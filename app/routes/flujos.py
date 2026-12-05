@@ -927,7 +927,7 @@ def _iniciar_registro_telefono(chat_id: int, sender: TelegramSender | None) -> N
     _responder_si_es_posible(
         sender,
         chat_id,
-        "Por favor envie su numero de telefono institucional. Ejemplo: +593987223658",
+        "Por favor envie su numero de telefono institucional. Ejemplo: +593991234567",
     )
 
 

@@ -9,7 +9,7 @@ class HealthRespuesta(BaseModel):
 
 
 class CrearBoletinRequest(BaseModel):
-    telefonos: list[str] = Field(..., min_length=1, examples=[["+593987223658"]])
+    telefonos: list[str] = Field(..., min_length=1, examples=[["+593991234567"]])
     url_boletin: HttpUrl
     titulo: str | None = Field(default=None, max_length=250)
     fecha_boletin: date | None = None
@@ -18,7 +18,7 @@ class CrearBoletinRequest(BaseModel):
 
 
 class SolicitarBarridoRequest(BaseModel):
-    telefonos: list[str] = Field(..., min_length=1, examples=[["+593987223658"]])
+    telefonos: list[str] = Field(..., min_length=1, examples=[["+593991234567"]])
     tipo_monitoreo_alerta_id: int = Field(default=6, examples=[6])
     fecha_barrido: date | None = None
     codigo: str | None = Field(default=None, max_length=150)
@@ -27,7 +27,7 @@ class SolicitarBarridoRequest(BaseModel):
 
 
 class RegistrarBarridoRequest(BaseModel):
-    telefono: str = Field(..., examples=["+593987223658"])
+    telefono: str = Field(..., examples=["+593991234567"])
     monitoreo_opcion_id: int = Field(..., examples=[16])
     latitud: float = Field(..., ge=-90, le=90, examples=[-0.1806532])
     longitud: float = Field(..., ge=-180, le=180, examples=[-78.4678382])
@@ -37,7 +37,7 @@ class RegistrarBarridoRequest(BaseModel):
 
 
 class CrearSeguimientoEventoRequest(BaseModel):
-    telefonos: list[str] = Field(..., min_length=1, examples=[["+593987223658"]])
+    telefonos: list[str] = Field(..., min_length=1, examples=[["+593991234567"]])
     evento_codigo: str = Field(..., max_length=150)
     descripcion: str = Field(..., min_length=1)
     fecha_inicio: date | None = None

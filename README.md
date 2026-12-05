@@ -84,7 +84,7 @@ Los endpoints reciben telefonos, no IDs internos. Ejemplo:
 
 ```json
 {
-  "telefonos": ["+593987223658"]
+  "telefonos": ["+593991234567"]
 }
 ```
 
@@ -92,7 +92,7 @@ Registro manual de respuesta de barrido:
 
 ```json
 {
-  "telefono": "+593987223658",
+  "telefono": "+593991234567",
   "monitoreo_opcion_id": 16,
   "latitud": -0.1806532,
   "longitud": -78.4678382,
@@ -114,7 +114,7 @@ Registro de contactos:
 1. El usuario escribe `/start` al bot.
 2. Telegram envia el update a `POST /api/telegram/webhook`.
 3. El bot responde pidiendo el telefono institucional.
-4. El usuario envia el telefono, por ejemplo `+593987223658`.
+4. El usuario envia el telefono, por ejemplo `+593991234567`.
 5. El webhook guarda `telefono -> chat_id` en `telegram_contactos`.
 
 En local, Telegram no puede llamar a `127.0.0.1`. Para probar desde Swagger, copia un objeto de `result[]` de `getUpdates` y pegalo como body en `/api/telegram/webhook`.
