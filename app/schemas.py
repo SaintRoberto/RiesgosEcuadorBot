@@ -199,6 +199,7 @@ class EventoRespuesta(BaseModel):
     canton: str | None = None
     parroquia: str | None = None
     fecha_reporte: str
+    hora_reporte: str
     foto_url: str
 
 

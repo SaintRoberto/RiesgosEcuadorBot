@@ -48,10 +48,42 @@ from app.schemas import (
 from app.telegram import TelegramDeliveryError, TelegramSender, get_optional_telegram_sender, get_telegram_sender
 from app.ubicacion import (
     extraer_ubicacion_administrativa_desde_address as _extraer_ubicacion_administrativa_desde_address,
+    esta_en_ecuador as _esta_en_ecuador,
     resolver_ubicacion_administrativa as _resolver_ubicacion_administrativa,
 )
 
 router = APIRouter(prefix="/api/telegram", tags=["telegram"])
+
+# Maximo de consultas a Nominatim por cada GET de reportes (limite de 1 req/s del servicio).
+MAX_GEOCODIFICACIONES_POR_SOLICITUD = 5
+
+
+def _completar_ubicacion_registro(
+    registro: Any,
+    cache: dict[tuple[float, float], dict[str, str | None]],
+    presupuesto: list[int],
+) -> bool:
+    """Completa provincia/canton/parroquia desde lat/lon. Devuelve True si cambio el registro."""
+    if registro.provincia and registro.canton and registro.parroquia:
+        return False
+    latitud = float(registro.latitud)
+    longitud = float(registro.longitud)
+    if not _esta_en_ecuador(latitud, longitud):
+        return False
+    cache_key = (latitud, longitud)
+    ubicacion_admin = cache.get(cache_key)
+    if ubicacion_admin is None:
+        if presupuesto[0] <= 0:
+            return False
+        presupuesto[0] -= 1
+        ubicacion_admin = _resolver_ubicacion_administrativa(latitud, longitud)
+        cache[cache_key] = ubicacion_admin
+    if not (ubicacion_admin["provincia"] or ubicacion_admin["canton"] or ubicacion_admin["parroquia"]):
+        return False
+    registro.provincia = registro.provincia or ubicacion_admin["provincia"]
+    registro.canton = registro.canton or ubicacion_admin["canton"]
+    registro.parroquia = registro.parroquia or ubicacion_admin["parroquia"]
+    return True
 
 TIPO_BOLETIN = "BOLETIN_DIARIO"
 TIPO_BARRIDO = "BARRIDO_GAD"
@@ -1320,21 +1352,13 @@ def _obtener_reporte_alertas(db: Session, tipo_monitoreo_alerta_id: int) -> Repo
     ).all()
     eventos: list[ReporteAlertaEventoRespuesta] = []
     ubicaciones_cache: dict[tuple[float, float], dict[str, str | None]] = {}
+    presupuesto_geocodificacion = [MAX_GEOCODIFICACIONES_POR_SOLICITUD]
     hubo_ubicaciones_actualizadas = False
     for evento, nombre_opcion_monitoreo in filas_eventos:
         latitud = float(evento.latitud)
         longitud = float(evento.longitud)
-        if evento.provincia is None or evento.canton is None or evento.parroquia is None:
-            cache_key = (latitud, longitud)
-            ubicacion_admin = ubicaciones_cache.get(cache_key)
-            if ubicacion_admin is None:
-                ubicacion_admin = _resolver_ubicacion_administrativa(latitud, longitud)
-                ubicaciones_cache[cache_key] = ubicacion_admin
-            if ubicacion_admin["provincia"] or ubicacion_admin["canton"] or ubicacion_admin["parroquia"]:
-                evento.provincia = ubicacion_admin["provincia"] or evento.provincia
-                evento.canton = ubicacion_admin["canton"] or evento.canton
-                evento.parroquia = ubicacion_admin["parroquia"] or evento.parroquia
-                hubo_ubicaciones_actualizadas = True
+        if _completar_ubicacion_registro(evento, ubicaciones_cache, presupuesto_geocodificacion):
+            hubo_ubicaciones_actualizadas = True
         eventos.append(
             ReporteAlertaEventoRespuesta(
                 id=evento.id,
@@ -3775,21 +3799,14 @@ def listar_respuestas_barridos(
     ).all()
 
     respuesta: list[BarridoRespuestaDetalle] = []
+    ubicaciones_cache: dict[tuple[float, float], dict[str, str | None]] = {}
+    presupuesto_geocodificacion = [MAX_GEOCODIFICACIONES_POR_SOLICITUD]
     hubo_ubicaciones_actualizadas = False
     for respuesta_barrido, barrido, nombre_tipo_monitoreo_alerta, nombre_opcion_monitoreo, telefono, nombres in filas:
         latitud = float(respuesta_barrido.latitud)
         longitud = float(respuesta_barrido.longitud)
-        if (
-            respuesta_barrido.provincia is None
-            or respuesta_barrido.canton is None
-            or respuesta_barrido.parroquia is None
-        ):
-            ubicacion_admin = _resolver_ubicacion_administrativa(latitud, longitud)
-            if ubicacion_admin["provincia"] or ubicacion_admin["canton"] or ubicacion_admin["parroquia"]:
-                respuesta_barrido.provincia = ubicacion_admin["provincia"] or respuesta_barrido.provincia
-                respuesta_barrido.canton = ubicacion_admin["canton"] or respuesta_barrido.canton
-                respuesta_barrido.parroquia = ubicacion_admin["parroquia"] or respuesta_barrido.parroquia
-                hubo_ubicaciones_actualizadas = True
+        if _completar_ubicacion_registro(respuesta_barrido, ubicaciones_cache, presupuesto_geocodificacion):
+            hubo_ubicaciones_actualizadas = True
 
         respuesta.append(
             BarridoRespuestaDetalle(
@@ -3886,21 +3903,13 @@ def listar_eventos(
 
     respuesta: list[EventoRespuesta] = []
     ubicaciones_cache: dict[tuple[float, float], dict[str, str | None]] = {}
+    presupuesto_geocodificacion = [MAX_GEOCODIFICACIONES_POR_SOLICITUD]
     hubo_ubicaciones_actualizadas = False
     for evento, nombre_tipo_monitoreo_alerta, nombre_opcion_monitoreo, nombres in filas:
         latitud = float(evento.latitud)
         longitud = float(evento.longitud)
-        if evento.provincia is None or evento.canton is None or evento.parroquia is None:
-            cache_key = (latitud, longitud)
-            ubicacion_admin = ubicaciones_cache.get(cache_key)
-            if ubicacion_admin is None:
-                ubicacion_admin = _resolver_ubicacion_administrativa(latitud, longitud)
-                ubicaciones_cache[cache_key] = ubicacion_admin
-            if ubicacion_admin["provincia"] or ubicacion_admin["canton"] or ubicacion_admin["parroquia"]:
-                evento.provincia = ubicacion_admin["provincia"] or evento.provincia
-                evento.canton = ubicacion_admin["canton"] or evento.canton
-                evento.parroquia = ubicacion_admin["parroquia"] or evento.parroquia
-                hubo_ubicaciones_actualizadas = True
+        if _completar_ubicacion_registro(evento, ubicaciones_cache, presupuesto_geocodificacion):
+            hubo_ubicaciones_actualizadas = True
 
         respuesta.append(
             EventoRespuesta(
@@ -3919,7 +3928,8 @@ def listar_eventos(
                 provincia=evento.provincia,
                 canton=evento.canton,
                 parroquia=evento.parroquia,
-                fecha_reporte=_formatear_fecha_reporte(evento.fecha_reporte),
+                fecha_reporte=evento.fecha_reporte.strftime("%d/%m/%Y"),
+                hora_reporte=evento.fecha_reporte.strftime("%H:%M"),
                 foto_url=str(request.url_for("obtener_foto_evento", evento_id=evento.id)),
             )
         )
