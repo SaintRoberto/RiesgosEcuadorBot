@@ -3928,7 +3928,7 @@ def listar_eventos(
                 provincia=evento.provincia,
                 canton=evento.canton,
                 parroquia=evento.parroquia,
-                fecha_reporte=evento.fecha_reporte.strftime("%Y-%m-%d"),
+                fecha_reporte=evento.fecha_reporte.strftime("%Y%m%d"),
                 hora_reporte=evento.fecha_reporte.strftime("%H:%M"),
                 foto_url=str(request.url_for("obtener_foto_evento", evento_id=evento.id)),
             )

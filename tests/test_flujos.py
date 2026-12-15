@@ -2655,9 +2655,8 @@ def test_endpoint_lista_eventos_con_nombre_tipo_monitoreo_alerta_y_campos_filtra
         assert item["provincia"] == "Guayas"
         assert item["canton"] == "Guayaquil"
         assert item["parroquia"] == "Tarqui"
-        assert len(item["fecha_reporte"]) == 10
-        assert item["fecha_reporte"][4] == "-"
-        assert item["fecha_reporte"][7] == "-"
+        assert len(item["fecha_reporte"]) == 8
+        assert item["fecha_reporte"].isdigit()
         assert len(item["hora_reporte"]) == 5
         assert item["hora_reporte"][2] == ":"
         assert item["foto_url"].endswith(f"/api/telegram/eventos/{evento_id}/foto")
