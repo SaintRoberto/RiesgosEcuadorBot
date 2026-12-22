@@ -574,3 +574,74 @@ def test_barrido_200(tipo, monkeypatch):
         sql("select count(*) from telegram_interacciones where parametros ? 'poll_id'")
         == 200
     )
+
+
+def test_general_telegram(tipo, monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    clave = datetime.now(ZoneInfo("America/Guayaquil")).strftime("%Y%m%d") + "-01"
+    monkeypatch.setattr(get_settings(), "barridos_piloto", True)
+    monkeypatch.setattr(f, "TIPO_ALERTA_LLUVIAS_ID", tipo)
+    monkeypatch.setenv("SITBOT_GENERAL", clave)
+    with SessionLocal() as db:
+        boton = f._teclado_menu_scripts(db)["inline_keyboard"][-1][0]
+    assert boton["text"] == "General · Lluvias"
+    menu = Fake()
+
+    def pedir(actor=1, chat="private", data=boton["callback_data"]):
+        with SessionLocal() as db:
+            return f._recibir_callback_menu_principal(
+                {"id":"abc", "from":{"id":actor}, "message":{"chat":{"id":actor,"type":chat}}, "data":data},
+                db, menu).estado
+
+    def elegir():
+        assert pedir() == "CONFIRMACION_REQUERIDA"
+        mensaje = menu.calls[-1][1]
+        assert "Lluvias" in mensaje["text"] and "TODOS" in mensaje["text"]
+        return [r[0]["callback_data"] for r in mensaje["reply_markup"]["inline_keyboard"]]
+
+    si, no = elegir()
+    assert pedir(data=no) == "BARRIDO_CANCELADO"
+    assert pedir(data=si) == "BARRIDO_NO_INICIADO"
+    assert pedir(data=elegir()[0]) == "BARRIDO_NO_INICIADO"
+    assert sql("select count(*) from sitbot_salida") == 0
+    with SessionLocal() as db:
+        cola.lanzar(
+            db,
+            db.get(TipoMonitoreoAlerta, tipo),
+            "PILOTO",
+            "Prueba",
+            date.today(),
+            [db.get(TelegramContacto, 1)],
+            piloto_id=1,
+        )
+    fake = Fake()
+    w.enviar(fake, w.reservar())
+    sql("update sitbot_salida set disponible=now()")
+    w.enviar(fake, w.reservar())
+
+    assert pedir(2) == "SCRIPT_NO_AUTORIZADO"
+    assert pedir(chat="group") == "BARRIDO_BLOQUEADO"
+    assert pedir(data="SCRIPT_GENERAL:GENERAL-TG-20000101-01:1") == "BARRIDO_NO_INICIADO"
+    viejo = elegir()[0]
+    si = elegir()[0]
+    assert pedir(data=viejo) == "BARRIDO_NO_INICIADO"
+    assert pedir(2, data=si) == "SCRIPT_NO_AUTORIZADO"
+    assert sql("select count(*) from sitbot_salida") == 1
+    with ThreadPoolExecutor(2) as pool:
+        assert sorted(pool.map(lambda _: pedir(data=si), range(2))) == ["BARRIDO_ENCOLADO", "BARRIDO_NO_INICIADO"]
+    assert sql("select count(*) from sitbot_salida") == 3
+    monkeypatch.delenv("SITBOT_GENERAL")
+    assert w.reservar() is None
+    assert pedir() == "BARRIDO_BLOQUEADO"
+    monkeypatch.setenv("SITBOT_GENERAL", clave)
+    for _ in range(2):
+        w.enviar(fake, w.reservar())
+    sql("update sitbot_salida set disponible=now()")
+    for _ in range(2):
+        w.enviar(fake, w.reservar())
+    assert pedir(data=elegir()[0]) == "BARRIDO_NO_INICIADO"
+    assert sql("select count(*) from telegram_barridos") == 2
+    assert w.reservar() is None
+    assert len(fake.calls) == 6

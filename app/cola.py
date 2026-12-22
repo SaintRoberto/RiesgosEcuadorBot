@@ -2,6 +2,8 @@
 
 import json
 import logging
+import os
+import re
 import time
 
 from fastapi import HTTPException
@@ -152,6 +154,13 @@ def procesar(engine):
     return True
 
 
+def codigo_general():
+    clave = os.environ.get("SITBOT_GENERAL", "")
+    if re.fullmatch(r"[0-9]{8}-[0-9]{2}", clave):
+        return "GENERAL-TG-" + clave
+    return None
+
+
 def lanzar(
     db, tipo, codigo, mensaje, fecha, contactos=None, usuario=None, *, piloto_id=None
 ):
@@ -164,6 +173,12 @@ def lanzar(
         or contactos[0].telegram_user_id != piloto_id
     ):
         raise HTTPException(409, "Solo se permite una prueba individual.")
+    return _crear_lote(db, tipo, codigo, mensaje, fecha, contactos, usuario, piloto_id)
+
+
+def _crear_lote(
+    db, tipo, codigo, mensaje, fecha, contactos=None, usuario=None, piloto_id=None
+):
     # Serializa dos pulsaciones simultáneas, incluso con varios procesos web.
     db.execute(text("SELECT pg_advisory_xact_lock(41006821)"))
     previo = db.scalar(

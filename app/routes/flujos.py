@@ -1,7 +1,11 @@
 import json
+import secrets
+import time
+from threading import Lock
 import logging
 import re
 import unicodedata
+from zoneinfo import ZoneInfo
 from decimal import Decimal
 from datetime import date, datetime, timezone
 from html import escape
@@ -799,12 +803,75 @@ def _enviar_opciones_monitoreo_si_es_posible(
     return opciones
 
 
+# Un solo worker posee el candado de procesamiento. Reiniciar invalida los botones pendientes.
+_confirmaciones = {}
+_guardia = Lock()
+
+
+def _boton_general():
+    conf = cola.get_settings()
+    codigo = cola.codigo_general()
+    hoy = datetime.now(ZoneInfo("America/Guayaquil")).strftime("%Y%m%d")
+    if conf.barridos_async and conf.barridos_piloto and codigo and codigo.startswith("GENERAL-TG-" + hoy + "-"):
+        return "SCRIPT_GENERAL:" + codigo + ":"
+    return None
+
+
+def _general(db, actor, data, sender):
+    prefijo = _boton_general()
+    if not prefijo:
+        raise HTTPException(409, "Envío general deshabilitado.")
+    if data.startswith(prefijo):
+        valor = data.removeprefix(prefijo)
+        tipo = db.get(TipoMonitoreoAlerta, int(valor)) if re.fullmatch(r"[0-9]{1,9}", valor) else None
+        if not tipo or not tipo.activo or not _opciones_monitoreo_barrido_activas(db, tipo.id):
+            raise HTTPException(409, "Emergencia no disponible.")
+        token = secrets.token_hex(12)
+        with _guardia:
+            _confirmaciones[actor] = (token, prefijo, tipo.id, tipo.descripcion, time.monotonic() + 300)
+        pregunta = f"¿Deseas lanzar el barrido de {tipo.descripcion} a TODOS los contactos elegibles?"
+        _responder_si_es_posible(sender, actor, pregunta, reply_markup={"inline_keyboard": [
+            [{"text": "Sí, enviar a todos", "callback_data": "SCRIPT_GENERAL:SI:" + token}],
+            [{"text": "Cancelar", "callback_data": "SCRIPT_GENERAL:NO:" + token}],
+        ]})
+        return TelegramWebhookRespuesta(estado="CONFIRMACION_REQUERIDA", mensaje=pregunta)
+    with _guardia:
+        actual = _confirmaciones.get(actor)
+        if not actual or actual[1] != prefijo or actual[4] < time.monotonic() or data not in (
+            "SCRIPT_GENERAL:SI:" + actual[0], "SCRIPT_GENERAL:NO:" + actual[0]
+        ):
+            raise HTTPException(409, "Botón vencido o ya utilizado. Consulte /progreso o abra /barridos.")
+        del _confirmaciones[actor]
+    if data.startswith("SCRIPT_GENERAL:NO:"):
+        mensaje = f"Barrido de {actual[3]} cancelado."
+        _responder_si_es_posible(sender, actor, mensaje)
+        return TelegramWebhookRespuesta(estado="BARRIDO_CANCELADO", mensaje=mensaje)
+    codigo = cola.codigo_general()
+    db.execute(sql("SELECT pg_advisory_xact_lock(41006821)"))
+    previo = db.scalar(select(TelegramBarrido.id).where(TelegramBarrido.codigo == codigo))
+    if previo:
+        raise HTTPException(409, f"Esta autorización ya se usó en el barrido {previo}. Consulte /progreso.")
+    tipo = db.get(TipoMonitoreoAlerta, actual[2], populate_existing=True)
+    if not tipo or not tipo.activo or tipo.descripcion != actual[3] or not _opciones_monitoreo_barrido_activas(db, tipo.id):
+        raise HTTPException(409, "La emergencia cambió. Abra /barridos.")
+    if not db.scalar(sql("""SELECT s.id FROM sitbot_salida s JOIN telegram_barridos b ON b.id=s.barrido
+        WHERE b.codigo='PILOTO' AND b.tipo_monitoreo_alerta_id=:tipo AND s.actor=:actor AND s.chat=:actor
+        AND s.estado='enviado' AND s.clase='encuesta' AND s.fin>now()-interval '24 hours' LIMIT 1"""),
+        {"tipo": tipo.id, "actor": actor}):
+        raise HTTPException(409, f"Primero use Solo para mí de {tipo.descripcion} en /barridos.")
+    texto = SCRIPT_BARRIDO_LLUVIA_MENSAJE if tipo.id == TIPO_ALERTA_LLUVIAS_ID else f"Barrido de {tipo.descripcion}"
+    total, b, _ = cola._crear_lote(db, tipo, codigo, texto, datetime.now(ZoneInfo("America/Guayaquil")).date())
+    mensaje = f"Barrido de {tipo.descripcion} ID {b.id}. Contactos en cola: {total}. Consulte /progreso."
+    _responder_si_es_posible(sender, actor, mensaje)
+    return TelegramWebhookRespuesta(estado="BARRIDO_ENCOLADO", mensaje=mensaje)
+
+
 def _teclado_menu_scripts(db: Session) -> dict[str, Any]:
     piloto = cola.get_settings().barridos_piloto
     prefijo = CALLBACK_PILOTO if piloto else CALLBACK_SCRIPT_ALERTA_PREFIX
     titulo = "Solo para mí" if piloto else "Barrido de"
     tipos_monitoreo_alerta = _tipos_monitoreo_alerta_activos(db)
-    return {
+    menu = {
         "inline_keyboard": [
             [
                 {
@@ -815,6 +882,11 @@ def _teclado_menu_scripts(db: Session) -> dict[str, Any]:
             for tipo_monitoreo_alerta in tipos_monitoreo_alerta
         ],
     }
+    general = _boton_general()
+    if general:
+        for tipo in tipos_monitoreo_alerta:
+            menu["inline_keyboard"].append([{"text": f"General · {tipo.descripcion}", "callback_data": general + str(tipo.id)}])
+    return menu
 
 
 def _teclado_riesgo_personas() -> dict[str, Any]:
@@ -2548,6 +2620,18 @@ def _recibir_callback_menu_principal(
         return _seleccionar_reporte_barrido(db, contacto, sender)
     if data == CALLBACK_REPORTE_EVENTO:
         return _seleccionar_reporte_evento(db, contacto, sender)
+    if isinstance(data, str) and data.startswith("SCRIPT_GENERAL:"):
+        if (not _boton_general() or chat.get("type") != "private"
+                or not (int(chat_id) == int(telegram_user_id) == contacto.chat_id == contacto.telegram_user_id)):
+            return TelegramWebhookRespuesta(estado="BARRIDO_BLOQUEADO", mensaje="Abra /barridos en privado.")
+        try:
+            return _general(db, int(telegram_user_id), data, sender)
+        except HTTPException as exc:
+            if exc.status_code != 409:
+                raise
+            _responder_si_es_posible(sender, int(chat_id), str(exc.detail))
+            return TelegramWebhookRespuesta(estado="BARRIDO_NO_INICIADO", mensaje=str(exc.detail))
+
     if isinstance(data, str) and data.startswith((CALLBACK_SCRIPT_ALERTA_PREFIX, CALLBACK_PILOTO)):
         piloto = cola.get_settings().barridos_piloto
         prefijo = CALLBACK_PILOTO if piloto else CALLBACK_SCRIPT_ALERTA_PREFIX
