@@ -27,11 +27,15 @@ log = logging.getLogger("sitbot")
 detener = threading.Event()
 settings = get_settings()
 
-PRIORIDAD = """SELECT * FROM sitbot_salida s WHERE estado='pendiente'
+# Un solo consumidor con candado. El orden por chat se aplica a ambos turnos.
+BASE_CHAT = """SELECT * FROM sitbot_salida s WHERE estado='pendiente'
 AND barrido IS NULL AND disponible<=now() AND NOT EXISTS (
  SELECT FROM sitbot_salida a WHERE a.chat=s.chat AND a.id<s.id
  AND a.barrido IS NULL AND a.estado IN ('pendiente','enviando'))
-ORDER BY disponible,id LIMIT 1 FOR UPDATE SKIP LOCKED"""
+"""
+TURNO = " ORDER BY disponible,id LIMIT 1 FOR UPDATE SKIP LOCKED"
+FIFO = BASE_CHAT + TURNO
+PREGUNTAS = BASE_CHAT + " AND s.actor IS NOT NULL" + TURNO
 MASIVO = """SELECT * FROM sitbot_salida s WHERE estado='pendiente'
 AND barrido IS NOT NULL AND clase=:clase AND disponible<=now()
 AND (NOT :piloto OR (s.chat=s.actor AND s.actor=ANY(CAST(:admins AS bigint[]))
@@ -118,33 +122,46 @@ def preparar(db, t):
     )
 
 
-def reservar(masivo=True):
+def elegir_masivo(db):
+    for clase in ("alternativa", "encuesta", "saludo"):
+        t = db.execute(
+            text(MASIVO),
+            {
+                "clase": clase,
+                "piloto": settings.barridos_piloto,
+                "admins": list(f._admin_telegram_user_ids())
+                if settings.barridos_piloto
+                else [],
+            },
+        ).first()
+        if t:
+            return t
+    return None
+
+
+def reservar(masivo=True, preferir_preguntas=True, turno_barrido=False):
     with SessionLocal.begin() as db:
         if db.scalar(
             text("SELECT hasta>clock_timestamp() FROM sitbot_limite WHERE id=1")
         ):
             return None
-        t = db.execute(text(PRIORIDAD)).first()
-        if not t and masivo:
-            for clase in ("alternativa", "encuesta", "saludo"):
-                t = db.execute(
-                    text(MASIVO),
-                    {
-                        "clase": clase,
-                        "piloto": settings.barridos_piloto,
-                        "admins": list(f._admin_telegram_user_ids())
-                        if settings.barridos_piloto
-                        else [],
-                    },
-                ).first()
-                if t:
-                    break
+        t = elegir_masivo(db) if masivo and turno_barrido else None
+        if t is None and preferir_preguntas:
+            t = db.execute(text(PREGUNTAS)).first()
+        if t is None:
+            t = db.execute(text(FIFO)).first()
+        if not t and masivo and not turno_barrido:
+            t = elegir_masivo(db)
         if not t:
             return None
         preparado = preparar(db, t)
         if not preparado:
             terminar(db, t, "omitido", "inactivo_o_sin_opciones")
-            return None
+            # Una campaña con contactos no elegibles no debe monopolizar el turno.
+            t = db.execute(text(PREGUNTAS)).first() or db.execute(text(FIFO)).first()
+            if not t:
+                return None
+            preparado = preparar(db, t)
         db.execute(
             text(
                 "UPDATE sitbot_salida SET estado='enviando',intentos=intentos+1 WHERE id=:id"
@@ -320,6 +337,8 @@ def main():
             control.submit(repetir, geo, 1)
             vuelos = {}
             siguiente = 0
+            proxima_salida = 0.0
+            turno = 0
             try:
                 while not detener.is_set():
                     for future in list(vuelos):
@@ -338,18 +357,37 @@ def main():
                         raise RuntimeError("Worker perdió exclusividad")
                     lock.commit()
                     libre = (
-                        time.monotonic() >= siguiente
+                        max(time.monotonic(), proxima_salida) >= siguiente
                         and sum(vuelos.values()) < settings.barridos_concurrencia
                     )
-                    tarea = reservar(libre)
+                    # Un turno de cada cinco para la cabecera general, incluso con
+                    # preguntas en espera. No saltarse una salida del mismo chat.
+                    tarea = reservar(
+                        libre,
+                        preferir_preguntas=turno % 5 != 4,
+                        turno_barrido=turno % 10 == 8,
+                    )
                     if not tarea:
-                        detener.wait(0.025)
+                        detener.wait(
+                            max(0.001, min(0.05, siguiente - time.monotonic()))
+                            if not libre
+                            else 0.05
+                        )
                         continue
                     masiva = bool(tarea[0].barrido)
+                    # El trabajo SQL cuenta para el intervalo. No acumular crédito
+                    # tras pausas ni emitir ráfagas para compensar retrasos.
+                    restante = (
+                        max(proxima_salida, siguiente if masiva else 0)
+                        - time.monotonic()
+                    )
+                    if restante > 0:
+                        detener.wait(restante)
                     vuelos[pool.submit(enviar, sender, tarea)] = masiva
+                    proxima_salida = time.monotonic() + 1 / 29
+                    turno += 1
                     if masiva:
                         siguiente = time.monotonic() + 1 / settings.barridos_por_segundo
-                    detener.wait(1 / 28)
             finally:
                 detener.set()
                 pool.shutdown(wait=True)

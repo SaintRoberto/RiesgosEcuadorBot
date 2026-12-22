@@ -47,6 +47,31 @@ class Salida:
         self.db, self.uid = db, uid
 
     def guardar(self, clase, chat_id, datos):
+        # Solo consolidar menús principales idénticos, consecutivos y aún no enviados.
+        # Nunca se eliminan respuestas, encuestas, alertas ni filas de la cola.
+        markup = datos.get("reply_markup") or {}
+        botones = markup.get("inline_keyboard") or []
+        if (
+            clase == "send_message"
+            and botones
+            and botones[0]
+            and str(botones[0][0].get("callback_data", "")).startswith("TIPO_ALERTA:")
+        ):
+            previo = self.db.execute(
+                text("""SELECT estado,clase,datos,intentos
+                FROM sitbot_salida WHERE chat=:chat AND barrido IS NULL
+                AND estado IN ('pendiente','enviando')
+                ORDER BY id DESC LIMIT 1 FOR UPDATE"""),
+                {"chat": chat_id},
+            ).first()
+            if (
+                previo
+                and previo.estado == "pendiente"
+                and previo.intentos == 0
+                and previo.clase == clase
+                and previo.datos == datos
+            ):
+                return {"ok": True}
         self.db.execute(
             text("""INSERT INTO sitbot_salida(chat,clase,datos,update_id)
             VALUES (:chat,:clase,CAST(:datos AS jsonb),:uid)"""),
@@ -73,7 +98,7 @@ def procesar(engine):
 
     with engine.begin() as conn:
         row = conn.execute(
-            text("""SELECT update_id,datos FROM sitbot_entrada t
+            text("""SELECT update_id,actor,datos FROM sitbot_entrada t
             WHERE estado='pendiente' AND NOT EXISTS (
               SELECT FROM sitbot_salida s WHERE s.actor=t.actor AND s.estado='enviando' AND s.clase IN ('encuesta','alternativa'))
             AND NOT EXISTS (
@@ -94,7 +119,26 @@ def procesar(engine):
                     join_transaction_mode="create_savepoint",
                 ) as db,
             ):
-                procesar_update(row.datos, db, Salida(db, row.update_id))
+                resultado = procesar_update(row.datos, db, Salida(db, row.update_id))
+                # Solo los pasos del formulario asocian el actor a una salida no masiva.
+                # La marca se confirma en la misma transacción y no viaja a Telegram.
+                if resultado.estado.startswith(
+                    (
+                        "ALERTA_",
+                        "BARRIDO_",
+                        "REPORTE_ALERTA_",
+                        "REPORTE_BARRIDO_",
+                        "REPORTE_EVENTO_",
+                        "FOTO_EVENTO_",
+                        "DESCRIPCION_EVENTO_",
+                        "UBICACION_",
+                    )
+                ):
+                    db.execute(
+                        text("""UPDATE sitbot_salida SET actor=:actor
+                        WHERE update_id=:uid AND barrido IS NULL AND estado='pendiente'"""),
+                        {"actor": row.actor, "uid": row.update_id},
+                    )
                 db.commit()
         except Exception as exc:
             error = type(exc).__name__

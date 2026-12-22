@@ -414,3 +414,163 @@ def test_piloto_no_despacha_cola_masiva(tipo, monkeypatch):
     monkeypatch.setattr(get_settings(), "barridos_piloto", True)
     assert w.reservar() is None
     assert sql("select count(*) from sitbot_salida where estado='pendiente'") == 2
+
+
+def test_turnos_chat_y_prioridad(tipo):
+    with SessionLocal.begin() as db:
+        cola.Salida(db, 101).send_message(1, text="menú")
+        cola.Salida(db, 102).send_poll(1, question="primera", options=["a", "b"])
+        cola.Salida(db, 103).send_poll(2, question="segunda", options=["a", "b"])
+    sql("update sitbot_salida set actor=chat where clase='send_poll'")
+    assert w.reservar()[0].update_id == 103
+    menu = w.reservar()
+    assert menu[0].update_id == 101
+    assert w.reservar() is None
+    w.enviar(Fake(), menu)
+    assert w.reservar()[0].update_id == 102
+
+
+def test_menu_consecutivo(tipo):
+    for uid in (1, 2):
+        ingresar(uid, 1, "/start")
+        assert cola.procesar(engine)
+    assert sql("SELECT count(*) FROM sitbot_salida") == 1
+    assert sql("SELECT count(*) FROM sitbot_entrada WHERE estado='listo'") == 2
+    w.enviar(Fake(), w.reservar())
+    ingresar(3, 1, "/start")
+    cola.procesar(engine)
+    assert sql("SELECT count(*) FROM sitbot_salida") == 2
+
+
+def test_turno_fifo(tipo):
+    with SessionLocal.begin() as db:
+        cola.Salida(db, 100).send_message(1, text="menú")
+        cola.Salida(db, 101).send_poll(2, question="urgente", options=["a", "b"])
+    sql("update sitbot_salida set actor=chat where clase='send_poll'")
+    assert w.reservar(preferir_preguntas=False)[0].update_id == 100
+
+
+@pytest.mark.skipif(
+    os.getenv("SITBOT_CARGA") != "1", reason="simulación con cola previa"
+)
+def test_cola_previa(tipo, monkeypatch):
+    import time
+    from threading import Event
+
+    class Red(Fake):
+        def send_message(self, chat_id, **kwargs):
+            time.sleep(0.565)
+            return super().send_message(chat_id, **kwargs)
+
+        def send_poll(self, chat_id, **kwargs):
+            time.sleep(0.565)
+            return super().send_poll(chat_id, **kwargs)
+
+    fake = Red()
+    monkeypatch.setattr(w, "get_telegram_sender", lambda: fake)
+    monkeypatch.setattr(w, "detener", Event())
+    monkeypatch.setattr(w.signal, "signal", lambda *args: None)
+    sql("""INSERT INTO sitbot_salida(chat,clase,datos)
+        SELECT i,'send_message','{"text":"Menú de prueba"}' FROM generate_series(5000,5465) i""")
+    sql("""INSERT INTO sitbot_salida(chat,clase,datos)
+        SELECT i,'send_poll','{"question":"Encuesta","options":["1","2"]}' FROM generate_series(6000,6070) i""")
+    sql("""INSERT INTO telegram_contactos(telegram_user_id,chat_id,telefono,activo)
+          SELECT i,i,'+5939'||lpad(i::text,8,'0'),true FROM generate_series(3,102) i""")
+    sql("""INSERT INTO telegram_interacciones(contacto_id,tipo_interaccion,parametros,estado)
+       SELECT id,'REPORTE_EVENTO','{"flujo":"REPORTE_ALERTA","paso":"ESPERANDO_DESCRIPCION_ALERTA"}','PROCESANDO'
+       FROM telegram_contactos WHERE chat_id>2""")
+    assert lanzar(tipo)[0] == 102
+    with ThreadPoolExecutor(12) as pool:
+        fut = pool.submit(w.main)
+        try:
+            for grupo in range(10):
+                futures = [
+                    pool.submit(ingresar, i, i, "Alerta de prueba")
+                    for i in range(3 + grupo * 10, 13 + grupo * 10)
+                ]
+                time.sleep(0.55)
+                assert all(j.result() for j in futures)
+            for _ in range(100):
+                if (
+                    sql(
+                        "select count(*) from sitbot_salida where update_id is not null and estado='enviado'"
+                    )
+                    == 100
+                ):
+                    break
+                time.sleep(0.1)
+        finally:
+            w.detener.set()
+            fut.result(timeout=15)
+    assert (
+        sql(
+            "select count(*) from sitbot_salida where update_id is not null and estado='enviado'"
+        )
+        == 100
+    )
+    assert (
+        sql(
+            "select count(*) from sitbot_salida where clase='send_message' and update_id is null and estado='enviado'"
+        )
+        > 0
+    )
+    completos = sql(
+        "select count(*) from sitbot_salida where barrido is not null and estado='enviado'"
+    )
+    print("Contactos con saludo y encuesta bajo saturación", completos)
+    assert completos > 0
+    print(
+        "Cola 537, p50/p95/p99 de 100 preguntas",
+        sql("""SELECT percentile_cont(ARRAY[0.5,0.95,0.99]) WITHIN GROUP
+        (ORDER BY extract(epoch FROM s.fin-e.recibido)) FROM sitbot_salida s JOIN sitbot_entrada e USING(update_id)"""),
+    )
+
+
+@pytest.mark.skipif(
+    os.getenv("SITBOT_CARGA") != "1", reason="campaña completa simulada"
+)
+def test_barrido_200(tipo, monkeypatch):
+    from threading import Event
+    import time
+
+    class Simulado(Fake):
+        def send_message(self, chat_id, **kwargs):
+            time.sleep(0.565)
+            return super().send_message(chat_id, **kwargs)
+
+        def send_poll(self, chat_id, **kwargs):
+            time.sleep(0.565)
+            return super().send_poll(chat_id, **kwargs)
+
+    fake = Simulado()
+    monkeypatch.setattr(w, "get_telegram_sender", lambda: fake)
+    monkeypatch.setattr(w, "detener", Event())
+    monkeypatch.setattr(w.signal, "signal", lambda *args: None)
+    sql("""INSERT INTO telegram_contactos(telegram_user_id,chat_id,telefono,activo)
+          SELECT i,i,'+5939'||lpad(i::text,8,'0'),true FROM generate_series(3,200) i""")
+    assert lanzar(tipo)[0] == 200
+    inicio = time.monotonic()
+    with ThreadPoolExecutor(1) as pool:
+        fut = pool.submit(w.main)
+        try:
+            for _ in range(450):
+                if (
+                    sql("select count(*) from sitbot_salida where estado='enviado'")
+                    == 200
+                ):
+                    break
+                time.sleep(0.1)
+        finally:
+            w.detener.set()
+            fut.result(timeout=15)
+    print("200 saludos y 200 encuestas (s)", round(time.monotonic() - inicio, 3))
+    assert len(fake.calls) == 400
+    for i in range(1, 201):
+        assert ["options" in data for chat, data in fake.calls if chat == i] == [
+            False,
+            True,
+        ]
+    assert (
+        sql("select count(*) from telegram_interacciones where parametros ? 'poll_id'")
+        == 200
+    )
