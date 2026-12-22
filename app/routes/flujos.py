@@ -169,6 +169,7 @@ CALLBACK_REPORTE_BARRIDO = "REPORTE_BARRIDO"
 CALLBACK_REPORTE_EVENTO = "REPORTE_EVENTO"
 MENSAJE_MENU_SCRIPTS = "Seleccione el Barrido que desea lanzar:"
 CALLBACK_SCRIPT_ALERTA_PREFIX = "SCRIPT_ALERTA:"
+CALLBACK_PILOTO = "SCRIPT_PILOTO:"
 TIPO_ALERTA_LLUVIAS_ID = 6
 TIPO_FLUJO_ALERTA = "ALERTA"
 TIPO_FLUJO_BARRIDO = "BARRIDO"
@@ -799,13 +800,16 @@ def _enviar_opciones_monitoreo_si_es_posible(
 
 
 def _teclado_menu_scripts(db: Session) -> dict[str, Any]:
+    piloto = cola.get_settings().barridos_piloto
+    prefijo = CALLBACK_PILOTO if piloto else CALLBACK_SCRIPT_ALERTA_PREFIX
+    titulo = "Solo para mí" if piloto else "Barrido de"
     tipos_monitoreo_alerta = _tipos_monitoreo_alerta_activos(db)
     return {
         "inline_keyboard": [
             [
                 {
-                    "text": f"Barrido de {tipo_monitoreo_alerta.descripcion.lower()}",
-                    "callback_data": f"{CALLBACK_SCRIPT_ALERTA_PREFIX}{tipo_monitoreo_alerta.id}",
+                    "text": f"{titulo} {tipo_monitoreo_alerta.descripcion.lower()}",
+                    "callback_data": f"{prefijo}{tipo_monitoreo_alerta.id}",
                 }
             ]
             for tipo_monitoreo_alerta in tipos_monitoreo_alerta
@@ -2544,9 +2548,18 @@ def _recibir_callback_menu_principal(
         return _seleccionar_reporte_barrido(db, contacto, sender)
     if data == CALLBACK_REPORTE_EVENTO:
         return _seleccionar_reporte_evento(db, contacto, sender)
-    if isinstance(data, str) and data.startswith(CALLBACK_SCRIPT_ALERTA_PREFIX):
+    if isinstance(data, str) and data.startswith((CALLBACK_SCRIPT_ALERTA_PREFIX, CALLBACK_PILOTO)):
+        piloto = cola.get_settings().barridos_piloto
+        prefijo = CALLBACK_PILOTO if piloto else CALLBACK_SCRIPT_ALERTA_PREFIX
+        if not data.startswith(prefijo) or (piloto and (
+            not cola.get_settings().barridos_async
+            or chat.get("type") != "private"
+            or not (int(chat_id) == int(telegram_user_id) == contacto.chat_id == contacto.telegram_user_id)
+        )):
+            return TelegramWebhookRespuesta(estado="BARRIDO_BLOQUEADO", mensaje="Abra /barridos en privado.")
+
         try:
-            tipo_monitoreo_alerta_id = int(data.removeprefix(CALLBACK_SCRIPT_ALERTA_PREFIX))
+            tipo_monitoreo_alerta_id = int(data.removeprefix(prefijo))
         except ValueError:
             tipo_monitoreo_alerta_id = 0
         tipo_monitoreo_alerta = db.get(TipoMonitoreoAlerta, tipo_monitoreo_alerta_id)
@@ -2561,7 +2574,15 @@ def _recibir_callback_menu_principal(
                 chat_id=contacto.chat_id,
             )
         try:
-            total, barrido = _ejecutar_script_barrido_alerta(db, sender, tipo_monitoreo_alerta.id)
+            if piloto:
+                if not _opciones_monitoreo_barrido_activas(db, tipo_monitoreo_alerta.id):
+                    raise HTTPException(409, "No hay niveles de barrido configurados.")
+                total, barrido, _ = cola.lanzar(
+                    db, tipo_monitoreo_alerta, "PILOTO", "Prueba individual", date.today(), [contacto],
+                    piloto_id=int(telegram_user_id),
+                )
+            else:
+                total, barrido = _ejecutar_script_barrido_alerta(db, sender, tipo_monitoreo_alerta.id)
         except HTTPException as exc:
             if exc.status_code != 409:
                 raise
@@ -3750,6 +3771,8 @@ def solicitar_barrido(
     db: Session = Depends(get_db),
     sender: TelegramSender = Depends(get_telegram_sender),
 ) -> EnvioFlujoRespuesta:
+    if cola.get_settings().barridos_piloto:
+        raise HTTPException(409, "Envíos por lote suspendidos durante el piloto.")
     tipo_monitoreo_alerta = _obtener_tipo_monitoreo_alerta_activa(db, payload.tipo_monitoreo_alerta_id)
     if not _opciones_monitoreo_barrido_activas(db, tipo_monitoreo_alerta.id):
         raise HTTPException(

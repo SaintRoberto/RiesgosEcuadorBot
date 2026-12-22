@@ -370,3 +370,47 @@ def test_error_antes_commit(tipo, monkeypatch):
     assert (
         sql("SELECT estado FROM sitbot_entrada WHERE datos IS NOT NULL") == "revision"
     )
+
+
+def test_piloto_solo_autor(tipo, monkeypatch):
+    monkeypatch.setattr(get_settings(), "barridos_piloto", True)
+    fake = Fake()
+    with SessionLocal() as db:
+        boton = f._teclado_menu_scripts(db)["inline_keyboard"][0][0]
+        assert boton["text"].startswith("Solo para mí")
+        assert boton["callback_data"] == f"SCRIPT_PILOTO:{tipo}"
+
+        def pulsar(actor, data, privado=True):
+            return f._recibir_callback_menu_principal(
+                {
+                    "id": "abc",
+                    "from": {"id": actor},
+                    "message": {
+                        "chat": {"id": actor, "type": "private" if privado else "group"}
+                    },
+                    "data": data,
+                },
+                db,
+                fake,
+            ).estado
+
+        assert pulsar(1, f"SCRIPT_ALERTA:{tipo}") == "BARRIDO_BLOQUEADO"
+        assert pulsar(2, boton["callback_data"]) == "SCRIPT_NO_AUTORIZADO"
+        assert pulsar(1, boton["callback_data"], False) == "BARRIDO_BLOQUEADO"
+        with pytest.raises(HTTPException) as error:
+            f.solicitar_barrido(None, db, fake)
+        assert error.value.status_code == 409
+        assert pulsar(1, boton["callback_data"]) == "BARRIDO_ENCOLADO"
+    assert sql("select count(*) from sitbot_salida") == 1
+    assert sql("select chat from sitbot_salida") == 1
+    assert w.reservar()[0].chat == 1
+    monkeypatch.setattr(get_settings(), "barridos_piloto", False)
+    with SessionLocal() as db:
+        assert pulsar(1, boton["callback_data"]) == "BARRIDO_BLOQUEADO"
+
+
+def test_piloto_no_despacha_cola_masiva(tipo, monkeypatch):
+    lanzar(tipo)
+    monkeypatch.setattr(get_settings(), "barridos_piloto", True)
+    assert w.reservar() is None
+    assert sql("select count(*) from sitbot_salida where estado='pendiente'") == 2

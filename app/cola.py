@@ -108,7 +108,18 @@ def procesar(engine):
     return True
 
 
-def lanzar(db, tipo, codigo, mensaje, fecha, contactos=None, usuario=None):
+def lanzar(
+    db, tipo, codigo, mensaje, fecha, contactos=None, usuario=None, *, piloto_id=None
+):
+    if get_settings().barridos_piloto and (
+        not piloto_id
+        or not contactos
+        or len(contactos) != 1
+        or codigo != "PILOTO"
+        or contactos[0].chat_id != piloto_id
+        or contactos[0].telegram_user_id != piloto_id
+    ):
+        raise HTTPException(409, "Solo se permite una prueba individual.")
     # Serializa dos pulsaciones simultáneas, incluso con varios procesos web.
     db.execute(text("SELECT pg_advisory_xact_lock(41006821)"))
     previo = db.scalar(
@@ -127,6 +138,9 @@ def lanzar(db, tipo, codigo, mensaje, fecha, contactos=None, usuario=None):
     if contactos is not None:
         filtro = "AND id=ANY(:ids)"
         params["ids"] = [c.id for c in contactos]
+    if piloto_id is not None:
+        filtro += " AND chat_id=:piloto AND telegram_user_id=:piloto"
+        params["piloto"] = piloto_id
     total = db.execute(
         text(
             """INSERT INTO sitbot_salida

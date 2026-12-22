@@ -34,6 +34,8 @@ AND barrido IS NULL AND disponible<=now() AND NOT EXISTS (
 ORDER BY disponible,id LIMIT 1 FOR UPDATE SKIP LOCKED"""
 MASIVO = """SELECT * FROM sitbot_salida s WHERE estado='pendiente'
 AND barrido IS NOT NULL AND clase=:clase AND disponible<=now()
+AND (NOT :piloto OR (s.chat=s.actor AND s.actor=ANY(CAST(:admins AS bigint[]))
+    AND EXISTS (SELECT FROM telegram_barridos b WHERE b.id=s.barrido AND b.codigo='PILOTO')))
 ORDER BY disponible,id LIMIT 1 FOR UPDATE SKIP LOCKED"""
 
 
@@ -125,7 +127,16 @@ def reservar(masivo=True):
         t = db.execute(text(PRIORIDAD)).first()
         if not t and masivo:
             for clase in ("alternativa", "encuesta", "saludo"):
-                t = db.execute(text(MASIVO), {"clase": clase}).first()
+                t = db.execute(
+                    text(MASIVO),
+                    {
+                        "clase": clase,
+                        "piloto": settings.barridos_piloto,
+                        "admins": list(f._admin_telegram_user_ids())
+                        if settings.barridos_piloto
+                        else [],
+                    },
+                ).first()
                 if t:
                     break
         if not t:
