@@ -1,7 +1,10 @@
-import json
+import logging
+import time
+from functools import lru_cache
 from typing import Any, Protocol
 from urllib import error, request
 
+import httpx
 from fastapi import HTTPException, status
 
 from app.config import get_settings
@@ -17,13 +20,17 @@ class TelegramSender(Protocol):
     ) -> dict[str, Any]:
         pass
 
-    def send_poll(self, chat_id: int, question: str, options: list[str]) -> dict[str, Any]:
+    def send_poll(
+        self, chat_id: int, question: str, options: list[str]
+    ) -> dict[str, Any]:
         pass
 
     def answer_callback_query(self, callback_query_id: str) -> dict[str, Any]:
         pass
 
-    def send_photo(self, chat_id: int, photo: str, caption: str | None = None) -> dict[str, Any]:
+    def send_photo(
+        self, chat_id: int, photo: str, caption: str | None = None
+    ) -> dict[str, Any]:
         pass
 
     def get_file(self, file_id: str) -> dict[str, Any]:
@@ -33,8 +40,24 @@ class TelegramSender(Protocol):
         pass
 
 
+log = logging.getLogger("uvicorn.error")
+# httpx registra la URL completa que contiene el token del bot.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
+
+@lru_cache(maxsize=1)
+def cliente():
+    return httpx.Client(
+        limits=httpx.Limits(max_connections=48, max_keepalive_connections=32)
+    )
+
+
 class TelegramDeliveryError(RuntimeError):
-    pass
+    def __init__(self, message, code=0, retry_after=0, uncertain=False):
+        super().__init__(message)
+        self.code = code
+        self.retry_after = retry_after
+        self.uncertain = uncertain
 
 
 class TelegramBotSender:
@@ -43,27 +66,29 @@ class TelegramBotSender:
         self._timeout = timeout
 
     def _post(self, method: str, payload: dict[str, Any]) -> dict[str, Any]:
-        body = json.dumps(payload).encode("utf-8")
-        http_request = request.Request(
-            f"https://api.telegram.org/bot{self._token}/{method}",
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-
+        inicio = time.monotonic()
         try:
-            with request.urlopen(http_request, timeout=self._timeout) as response:
-                response_body = response.read().decode("utf-8")
-        except error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
-            raise TelegramDeliveryError(f"Telegram rechazo el mensaje: {detail}") from exc
-        except OSError as exc:
-            raise TelegramDeliveryError(f"No se pudo conectar con Telegram: {exc}") from exc
-
-        data = json.loads(response_body)
-        if not data.get("ok"):
-            raise TelegramDeliveryError(f"Telegram respondio con error: {data}")
-        return data
+            response = cliente().post(
+                f"https://api.telegram.org/bot{self._token}/{method}",
+                json=payload,
+                timeout=self._timeout,
+            )
+            data = response.json()
+            if not data.get("ok"):
+                code = int(data.get("error_code") or response.status_code)
+                retry = int((data.get("parameters") or {}).get("retry_after", 0))
+                raise TelegramDeliveryError(
+                    f"Telegram HTTP {code}", code, retry, code >= 500
+                )
+            return data
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+            raise TelegramDeliveryError("Sin conexion", code=-1) from None
+        except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+            raise TelegramDeliveryError("Entrega incierta", uncertain=True) from None
+        finally:
+            log.info(
+                "telegram metodo=%s ms=%.1f", method, (time.monotonic() - inicio) * 1000
+            )
 
     def send_message(
         self,
@@ -79,7 +104,9 @@ class TelegramBotSender:
             payload["parse_mode"] = parse_mode
         return self._post("sendMessage", payload)
 
-    def send_poll(self, chat_id: int, question: str, options: list[str]) -> dict[str, Any]:
+    def send_poll(
+        self, chat_id: int, question: str, options: list[str]
+    ) -> dict[str, Any]:
         return self._post(
             "sendPoll",
             {
@@ -94,9 +121,13 @@ class TelegramBotSender:
         )
 
     def answer_callback_query(self, callback_query_id: str) -> dict[str, Any]:
-        return self._post("answerCallbackQuery", {"callback_query_id": callback_query_id})
+        return self._post(
+            "answerCallbackQuery", {"callback_query_id": callback_query_id}
+        )
 
-    def send_photo(self, chat_id: int, photo: str, caption: str | None = None) -> dict[str, Any]:
+    def send_photo(
+        self, chat_id: int, photo: str, caption: str | None = None
+    ) -> dict[str, Any]:
         payload: dict[str, Any] = {"chat_id": chat_id, "photo": photo}
         if caption is not None:
             payload["caption"] = caption
@@ -116,9 +147,13 @@ class TelegramBotSender:
                 return response.read()
         except error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
-            raise TelegramDeliveryError(f"Telegram rechazo la descarga del archivo: {detail}") from exc
+            raise TelegramDeliveryError(
+                f"Telegram rechazo la descarga del archivo: {detail}"
+            ) from exc
         except OSError as exc:
-            raise TelegramDeliveryError(f"No se pudo descargar el archivo de Telegram: {exc}") from exc
+            raise TelegramDeliveryError(
+                f"No se pudo descargar el archivo de Telegram: {exc}"
+            ) from exc
 
 
 def get_telegram_sender() -> TelegramSender:

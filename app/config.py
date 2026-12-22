@@ -1,6 +1,6 @@
 from functools import lru_cache
 
-from pydantic import SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -11,6 +11,12 @@ class Settings(BaseSettings):
     database_url: str
     telegram_bot_token: SecretStr | None = None
     telegram_admin_user_ids: str = ""
+    barridos_async: bool = False
+    barridos_por_segundo: int = Field(20, ge=1, le=25)
+    barridos_concurrencia: int = Field(15, ge=1, le=32)
+    barridos_max_reintentos: int = Field(5, ge=0, le=10)
+    db_pool_size: int = Field(5, ge=1, le=30)
+    db_max_overflow: int = Field(10, ge=0, le=30)
 
     @field_validator("app_root_path")
     @classmethod

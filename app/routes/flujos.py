@@ -1,15 +1,20 @@
 import json
+import logging
 import re
 import unicodedata
 from decimal import Decimal
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from html import escape
 from typing import Any
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy import and_, func, or_, select
+from sqlalchemy import text as sql
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+
+from app import cola
 
 from app.database import get_db
 from app.config import get_settings
@@ -47,7 +52,6 @@ from app.schemas import (
 )
 from app.telegram import TelegramDeliveryError, TelegramSender, get_optional_telegram_sender, get_telegram_sender
 from app.ubicacion import (
-    extraer_ubicacion_administrativa_desde_address as _extraer_ubicacion_administrativa_desde_address,
     esta_en_ecuador as _esta_en_ecuador,
     resolver_ubicacion_administrativa as _resolver_ubicacion_administrativa,
 )
@@ -426,7 +430,8 @@ def _guardar_barrido(
             status_code=status.HTTP_409_CONFLICT,
             detail="La opcion seleccionada no esta configurada para barridos.",
         )
-    ubicacion_admin = _resolver_ubicacion_administrativa(latitud, longitud)
+    ubicacion_admin = (dict(provincia=None, canton=None, parroquia=None)
+                       if cola.get_settings().barridos_async else _resolver_ubicacion_administrativa(latitud, longitud))
 
     respuesta_barrido = db.scalars(
         select(TelegramBarridoRespuesta).where(
@@ -464,6 +469,7 @@ def _guardar_barrido(
         respuesta_barrido.canton = ubicacion_admin["canton"]
         respuesta_barrido.parroquia = ubicacion_admin["parroquia"]
 
+    cola.geografia(db, "barrido", respuesta_barrido, registro)
     parametros.pop("ubicacion_pendiente", None)
     registro.parametros = parametros
     registro.respuesta = {
@@ -586,7 +592,8 @@ def _responder_si_es_posible(
         return
     try:
         sender.send_message(chat_id=chat_id, text=texto, reply_markup=reply_markup, parse_mode=parse_mode)
-    except TelegramDeliveryError:
+    except TelegramDeliveryError as exc:
+        logging.getLogger("uvicorn.error").warning("Telegram fallo codigo=%s", exc.code)
         return
 
 
@@ -920,7 +927,8 @@ def _responder_callback_si_es_posible(sender: TelegramSender | None, callback_qu
         return
     try:
         sender.answer_callback_query(callback_query_id=callback_query_id)
-    except TelegramDeliveryError:
+    except TelegramDeliveryError as exc:
+        logging.getLogger("uvicorn.error").warning("Telegram fallo codigo=%s", exc.code)
         return
 
 
@@ -954,8 +962,14 @@ def _solicitar_ubicacion_evento_si_es_posible(sender: TelegramSender | None, cha
     )
 
 
-def _iniciar_registro_telefono(chat_id: int, sender: TelegramSender | None) -> None:
-    REGISTROS_TELEFONO_PENDIENTES[chat_id] = datetime.now(timezone.utc)
+def _iniciar_registro_telefono(db: Session, chat_id: int, sender: TelegramSender | None) -> None:
+    if cola.get_settings().barridos_async:
+        db.execute(sql("""INSERT INTO sitbot_registro VALUES (:chat, now()+:ttl*interval '1 second')
+            ON CONFLICT(chat) DO UPDATE SET vence=excluded.vence"""),
+            {"chat": chat_id, "ttl": REGISTRO_TELEFONO_TTL_SEGUNDOS})
+        db.commit()
+    else:
+        REGISTROS_TELEFONO_PENDIENTES[chat_id] = datetime.now(timezone.utc)
     _responder_si_es_posible(
         sender,
         chat_id,
@@ -963,7 +977,9 @@ def _iniciar_registro_telefono(chat_id: int, sender: TelegramSender | None) -> N
     )
 
 
-def _registro_telefono_pendiente(chat_id: int) -> bool:
+def _registro_telefono_pendiente(db: Session, chat_id: int) -> bool:
+    if cola.get_settings().barridos_async:
+        return bool(db.scalar(sql("DELETE FROM sitbot_registro WHERE chat=:chat RETURNING vence>now()"), {"chat":chat_id}))
     fecha_inicio = REGISTROS_TELEFONO_PENDIENTES.get(chat_id)
     if fecha_inicio is None:
         return False
@@ -987,10 +1003,17 @@ def _registrar_telefono_autorizado(
         select(TelegramContacto).where(
             TelegramContacto.telefono.in_(variantes_telefono),
             TelegramContacto.activo.is_(True),
-        )
+        ).with_for_update()
     ).first()
     if contacto is None:
         return "ACCESO_NO_AUTORIZADO", MENSAJE_ACCESO_NO_AUTORIZADO, None
+
+    conflicto = ("TELEFONO_YA_REGISTRADO", "Su cuenta de Telegram ya esta vinculada a otro contacto.", None)
+    if db.scalar(select(TelegramContacto.id).where(
+        TelegramContacto.id != contacto.id,
+        or_(TelegramContacto.telegram_user_id == telegram_user_id, TelegramContacto.chat_id == chat_id),
+    ).limit(1)) is not None:
+        return conflicto
 
     telegram_ocupado = (
         not _valor_identidad_vacio(contacto.telegram_user_id)
@@ -1011,7 +1034,18 @@ def _registrar_telefono_autorizado(
         mensaje = "Registro guardado correctamente."
         estado = "REGISTRADO"
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        if getattr(exc.orig, "sqlstate", None) != "23505":
+            raise
+        if not db.scalar(select(TelegramContacto.id).where(or_(
+            TelegramContacto.telegram_user_id == telegram_user_id,
+            TelegramContacto.chat_id == chat_id,
+        )).limit(1)):
+            raise
+        return conflicto
     return estado, mensaje, contacto
 
 
@@ -1143,6 +1177,7 @@ def _iniciar_reporte_barrido(
         registro.codigo = codigo or registro.codigo
         registro.mensaje = mensaje or registro.mensaje or "Reporte de barrido iniciado desde Telegram"
         parametros = dict(registro.parametros or {})
+        parametros.pop("poll_id", None)
         parametros.update(parametros_base)
         if fecha_barrido is None:
             parametros["fecha_barrido"] = parametros.get("fecha_barrido")
@@ -1170,6 +1205,15 @@ def _ejecutar_script_barrido_alerta(
             status_code=status.HTTP_409_CONFLICT,
             detail="No existen niveles configurados para este tipo de alerta.",
         )
+    if cola.get_settings().barridos_async:
+        lluvia = tipo_monitoreo_alerta.id == TIPO_ALERTA_LLUVIAS_ID
+        total, barrido, _ = cola.lanzar(
+            db, tipo_monitoreo_alerta,
+            SCRIPT_BARRIDO_LLUVIA_CODIGO if lluvia else f"BARRIDO-{tipo_monitoreo_alerta.id}",
+            SCRIPT_BARRIDO_LLUVIA_MENSAJE if lluvia else f"Barrido de {tipo_monitoreo_alerta.descripcion.lower()}",
+            date.today(),
+        )
+        return total, barrido
     contactos = list(
         db.scalars(
             select(TelegramContacto).where(
@@ -1357,7 +1401,7 @@ def _obtener_reporte_alertas(db: Session, tipo_monitoreo_alerta_id: int) -> Repo
     for evento, nombre_opcion_monitoreo in filas_eventos:
         latitud = float(evento.latitud)
         longitud = float(evento.longitud)
-        if _completar_ubicacion_registro(evento, ubicaciones_cache, presupuesto_geocodificacion):
+        if not cola.get_settings().barridos_async and _completar_ubicacion_registro(evento, ubicaciones_cache, presupuesto_geocodificacion):
             hubo_ubicaciones_actualizadas = True
         eventos.append(
             ReporteAlertaEventoRespuesta(
@@ -1640,7 +1684,8 @@ def _guardar_reporte_evento(
             status_code=status.HTTP_409_CONFLICT,
             detail="El reporte de evento no tiene foto y descripcion completas.",
         )
-    ubicacion_admin = _resolver_ubicacion_administrativa(latitud, longitud)
+    ubicacion_admin = (dict(provincia=None, canton=None, parroquia=None)
+                       if cola.get_settings().barridos_async else _resolver_ubicacion_administrativa(latitud, longitud))
 
     evento = TelegramEvento(
         contacto_id=contacto.id,
@@ -1654,6 +1699,7 @@ def _guardar_reporte_evento(
         parroquia=ubicacion_admin["parroquia"],
     )
     db.add(evento)
+    cola.geografia(db, "evento", evento, registro)
     parametros["ubicacion"] = {"latitud": latitud, "longitud": longitud}
     parametros["paso"] = "COMPLETADO"
     registro.parametros = parametros
@@ -1841,7 +1887,8 @@ def _guardar_foto_y_finalizar_alerta(
     cantidad_personas_riesgo = int(parametros.get("cantidad_personas_riesgo") or 0)
     latitud = float(ubicacion["latitud"])
     longitud = float(ubicacion["longitud"])
-    ubicacion_admin = _resolver_ubicacion_administrativa(latitud, longitud)
+    ubicacion_admin = (dict(provincia=None, canton=None, parroquia=None)
+                       if cola.get_settings().barridos_async else _resolver_ubicacion_administrativa(latitud, longitud))
 
     evento = TelegramEvento(
         contacto_id=contacto.id,
@@ -1859,6 +1906,7 @@ def _guardar_foto_y_finalizar_alerta(
         parroquia=ubicacion_admin["parroquia"],
     )
     db.add(evento)
+    cola.geografia(db, "evento", evento, registro)
     parametros["provincia"] = ubicacion_admin["provincia"]
     parametros["canton"] = ubicacion_admin["canton"]
     parametros["parroquia"] = ubicacion_admin["parroquia"]
@@ -2137,6 +2185,9 @@ def _recibir_opcion_monitoreo_barrido(
             telefono=contacto.telefono,
             chat_id=contacto.chat_id,
         )
+    poll_id = (registro.parametros or {}).get("poll_id")
+    if poll_id and (poll_id != poll_answer.get("poll_id") or registro.parametros.get("paso") != PASO_BARRIDO_ENCUESTA):
+        return TelegramWebhookRespuesta(estado="ENCUESTA_IGNORADA", mensaje="Encuesta anterior o ya respondida.")
     opcion_monitoreo = _opcion_barrido_desde_respuesta(db, registro, poll_answer)
     if opcion_monitoreo is None:
         return TelegramWebhookRespuesta(
@@ -2509,7 +2560,17 @@ def _recibir_callback_menu_principal(
                 telefono=contacto.telefono,
                 chat_id=contacto.chat_id,
             )
-        total, barrido = _ejecutar_script_barrido_alerta(db, sender, tipo_monitoreo_alerta.id)
+        try:
+            total, barrido = _ejecutar_script_barrido_alerta(db, sender, tipo_monitoreo_alerta.id)
+        except HTTPException as exc:
+            if exc.status_code != 409:
+                raise
+            _responder_si_es_posible(sender, int(chat_id), str(exc.detail))
+            return TelegramWebhookRespuesta(estado="BARRIDO_NO_INICIADO", mensaje=str(exc.detail))
+        if cola.get_settings().barridos_async:
+            mensaje = f"Barrido id: {barrido.id}. Contactos en cola: {total}. Consulte /progreso."
+            _responder_si_es_posible(sender, int(chat_id), mensaje)
+            return TelegramWebhookRespuesta(estado="BARRIDO_ENCOLADO", mensaje=mensaje)
         mensaje = (
             f"Script de barridos {tipo_monitoreo_alerta.descripcion.lower()} ejecutado. "
             f"Barrido id: {barrido.id}. Solicitudes enviadas: {total}."
@@ -2712,8 +2773,23 @@ def recibir_webhook_telegram(
     db: Session = Depends(get_db),
     sender: TelegramSender | None = Depends(get_optional_telegram_sender),
 ) -> TelegramWebhookRespuesta:
+    if cola.get_settings().barridos_async:
+        nuevo = cola.recibir(db, update)
+        if nuevo and update.get("callback_query"):
+            _responder_callback_si_es_posible(sender, update["callback_query"].get("id"))
+        return TelegramWebhookRespuesta(estado="ENCOLADO" if nuevo else "DUPLICADO", mensaje="Recibido")
+    return procesar_update(update, db, sender)
+
+
+def procesar_update(update: dict[str, Any], db: Session, sender: TelegramSender | None) -> TelegramWebhookRespuesta:
     poll_answer = update.get("poll_answer")
     if isinstance(poll_answer, dict):
+        if cola.get_settings().barridos_async and poll_answer.get("poll_id"):
+            usuario = (poll_answer.get("user") or {}).get("id")
+            contacto = _contacto_por_telegram_user_id(db, int(usuario)) if usuario else None
+            reg = _interaccion_barrido_activa_por_contacto(db, contacto.id) if contacto else None
+            if reg and (reg.parametros or {}).get("poll_id") == poll_answer["poll_id"]:
+                return _recibir_opcion_monitoreo_barrido(poll_answer, db, sender)
         respuesta_alerta = _recibir_opcion_monitoreo_alerta(poll_answer, db, sender)
         if respuesta_alerta is not None:
             return respuesta_alerta
@@ -2739,6 +2815,15 @@ def recibir_webhook_telegram(
         )
 
     nombres = _nombre_desde_update(origen, chat)
+
+    if (cola.get_settings().barridos_async and texto.lower() == "/progreso"
+            and _es_administrador(int(telegram_user_id))
+            and _contacto_autorizado_por_identidad(db, int(chat_id), int(telegram_user_id))):
+        filas = cola.progreso(db)
+        mensaje = ("Barrido " + str(filas[0].barrido) + "\n" + "\n".join(
+            f"{f.estado}: {f.total}" for f in filas)) if filas else "Sin barridos en cola."
+        _responder_si_es_posible(sender, int(chat_id), mensaje)
+        return TelegramWebhookRespuesta(estado="PROGRESO", mensaje=mensaje)
 
     if _es_comando_scripts(texto):
         contacto = _contacto_autorizado_por_identidad(db, int(chat_id), int(telegram_user_id))
@@ -2798,7 +2883,7 @@ def recibir_webhook_telegram(
         contacto = _contacto_autorizado_por_identidad(db, int(chat_id), int(telegram_user_id))
         if contacto is None:
             if _es_inicio_registro(texto):
-                _iniciar_registro_telefono(int(chat_id), sender)
+                _iniciar_registro_telefono(db, int(chat_id), sender)
                 return TelegramWebhookRespuesta(
                     estado="ESPERANDO_TELEFONO",
                     mensaje="Se solicito el telefono institucional.",
@@ -2820,7 +2905,7 @@ def recibir_webhook_telegram(
         )
 
     if _es_comando_registro(texto):
-        _iniciar_registro_telefono(int(chat_id), sender)
+        _iniciar_registro_telefono(db, int(chat_id), sender)
         return TelegramWebhookRespuesta(
             estado="ESPERANDO_TELEFONO",
             mensaje="Se solicito el telefono institucional.",
@@ -3521,7 +3606,7 @@ def recibir_webhook_telegram(
 
     telefono = _extraer_telefono_de_mensaje(message, texto)
     if telefono:
-        if not _registro_telefono_pendiente(int(chat_id)):
+        if not _registro_telefono_pendiente(db, int(chat_id)):
             _responder_si_es_posible(
                 sender,
                 int(chat_id),
@@ -3675,6 +3760,10 @@ def solicitar_barrido(
     fecha_barrido = payload.fecha_barrido or date.today()
     codigo = _codigo("BARRIDO", payload.codigo, fecha_barrido)
     mensaje = payload.mensaje or MENSAJE_SOLICITAR_UBICACION
+    if cola.get_settings().barridos_async:
+        _, barrido, registros = cola.lanzar(db, tipo_monitoreo_alerta, codigo, mensaje, fecha_barrido,
+                                            contactos, payload.usuario_id)
+        return _respuesta_envio(codigo, registros, barrido_id=barrido.id)
     barrido = _crear_cabecera_barrido(
         db=db,
         tipo_monitoreo_alerta_id=tipo_monitoreo_alerta.id,

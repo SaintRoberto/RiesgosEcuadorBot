@@ -4,3 +4,5 @@ SQLAlchemy==2.0.41
 psycopg[binary]==3.2.13
 pydantic-settings==2.10.1
 alembic==1.16.4
+
+httpx==0.28.1

@@ -159,12 +159,10 @@ def _asegurar_tabla_eventos(session: Session) -> None:
 
 
 def _asegurar_tablas_barridos(session: Session) -> None:
-    session.execute(text("DROP TABLE IF EXISTS public.telegram_barrido_respuestas"))
-    session.execute(text("DROP TABLE IF EXISTS public.telegram_barridos"))
     session.execute(
         text(
             """
-            CREATE TABLE public.telegram_barridos
+            CREATE TABLE IF NOT EXISTS public.telegram_barridos
             (
                 id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
                 tipo_monitoreo_alerta_id bigint NOT NULL,
@@ -185,7 +183,7 @@ def _asegurar_tablas_barridos(session: Session) -> None:
     session.execute(
         text(
             """
-            CREATE TABLE public.telegram_barrido_respuestas
+            CREATE TABLE IF NOT EXISTS public.telegram_barrido_respuestas
             (
                 id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
                 barrido_id bigint NOT NULL,
@@ -1499,8 +1497,9 @@ def test_webhook_scripts_ejecuta_barrido_lluvia() -> None:
             if str(mensaje["text"]).startswith("<b>BARRIDO DE LLUVIAS")
         ]
         assert len(mensajes_barrido) == 3
-        assert mensajes_barrido[0]["parse_mode"] == "HTML"
-        assert mensajes_barrido[0]["text"] == (
+        saludo = next(m for m in mensajes_barrido if m["chat_id"] == chat_id_1)
+        assert saludo["parse_mode"] == "HTML"
+        assert saludo["text"] == (
             f"<b>BARRIDO DE LLUVIAS NO  {barrido_id} - {fecha_hora_barrido.strftime('%d/%m/%Y %HH%M')}.</b>\n"
             "Bienvenido Usuario Uno, ayúdame reportando como están las lluvias en la zona donde te encuentras."
         )
