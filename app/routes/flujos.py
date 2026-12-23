@@ -1336,7 +1336,74 @@ def _ultimo_barrido_por_tipo_monitoreo_alerta(db: Session, tipo_monitoreo_alerta
     ).first()
 
 
-def _obtener_reporte_barrido(db: Session, barrido: TelegramBarrido) -> ReporteAlertaRespuesta:
+def _historial_barridos(db, sender, chat_id, tipo=0, pagina=0):
+    limite = 8
+    filas = db.execute(sql("""
+        SELECT b.id, t.descripcion, b.fecha_barrido
+        FROM telegram_barridos b
+        JOIN tipo_monitoreo_alertas t ON t.id=b.tipo_monitoreo_alerta_id
+        WHERE (:tipo=0 OR t.id=:tipo)
+        ORDER BY b.fecha_barrido DESC, b.id DESC
+        LIMIT :cantidad OFFSET :inicio
+    """), dict(tipo=tipo, cantidad=limite + 1, inicio=pagina * limite)).all()
+    teclado = []
+    for numero, nombre, fecha in filas[:limite]:
+        cuando = fecha.astimezone(ZoneInfo("America/Guayaquil"))
+        teclado.append([{
+            "text": f"#{numero} · {nombre[:30]} · {cuando:%d/%m/%y %H:%M}",
+            "callback_data": f"RBID:{numero}",
+        }])
+    nav = []
+    if pagina:
+        nav.append({"text": "‹ Anterior", "callback_data": f"RBPG:{tipo}:{pagina-1}"})
+    if len(filas) > limite:
+        nav.append({"text": "Siguiente ›", "callback_data": f"RBPG:{tipo}:{pagina+1}"})
+    if nav:
+        teclado.append(nav)
+    if tipo or pagina:
+        teclado.append([{"text": "Todos los barridos", "callback_data": "RBPG:0:0"}])
+    teclado.append([
+        {"text": "Filtrar por tipo", "callback_data": CALLBACK_MENU_REPORTE_BARRIDOS},
+        {"text": "Reportes de alertas", "callback_data": CALLBACK_MENU_REPORTE_ALERTAS},
+    ])
+    titulo = f"Barridos · Página {pagina+1} · Hora de Ecuador continental" if filas else "No hay barridos en esta página."
+    mensaje = titulo + "\nElige un barrido o escribe /reportes 179 para consultar un ID."
+    _responder_si_es_posible(sender, chat_id, mensaje, reply_markup={"inline_keyboard": teclado})
+    return TelegramWebhookRespuesta(estado="MENU_REPORTES", mensaje=mensaje, chat_id=chat_id)
+
+
+def _estadisticas_barrido(db, sender, chat_id, valor):
+    valido = re.fullmatch(r"[1-9][0-9]{0,18}", valor) and int(valor) < 2**63
+    barrido = db.get(TelegramBarrido, int(valor)) if valido else None
+    if barrido is None:
+        mensaje = (f"No se encontró el barrido #{valor}." if valido else "ID inválido. Ejemplo: /reportes 179")
+        _responder_si_es_posible(sender, chat_id, mensaje)
+        return TelegramWebhookRespuesta(estado="BARRIDO_NO_ENCONTRADO", mensaje=mensaje, chat_id=chat_id)
+
+    reporte = _obtener_reporte_barrido(db, barrido, historico=True)
+    fecha = barrido.fecha_barrido.astimezone(ZoneInfo("America/Guayaquil"))
+    lineas = [
+        f"Barrido #{barrido.id} · {reporte.nombre_tipo_monitoreo_alerta}",
+        f"{fecha:%d/%m/%Y %H:%M} · Ecuador continental",
+        f"Respuestas registradas: {reporte.total}",
+    ]
+    for opcion in reporte.opciones:
+        porcentaje = 100 * opcion.cantidad / reporte.total if reporte.total else 0
+        lineas.append(f"• {opcion.nombre}: {opcion.cantidad} ({porcentaje:.1f} %)")
+    mensaje = "\n".join(lineas)
+    _responder_si_es_posible(sender, chat_id, mensaje, reply_markup={"inline_keyboard": [[
+        {"text": "Actualizar", "callback_data": f"RBID:{barrido.id}"},
+        {"text": "Ver barridos", "callback_data": "RBPG:0:0"},
+    ]]})
+    if sender and reporte.total:
+        try:
+            sender.send_photo(chat_id=chat_id, photo=reporte.chart_url, caption=f"Barrido #{barrido.id}")
+        except TelegramDeliveryError as exc:
+            logging.getLogger("uvicorn.error").warning("Gráfico de barrido: %s", exc.code)
+    return TelegramWebhookRespuesta(estado="REPORTE_BARRIDO_ENVIADO", mensaje=mensaje, chat_id=chat_id)
+
+
+def _obtener_reporte_barrido(db: Session, barrido: TelegramBarrido, *, historico: bool = False) -> ReporteAlertaRespuesta:
     tipo_monitoreo_alerta = db.get(TipoMonitoreoAlerta, barrido.tipo_monitoreo_alerta_id)
     if tipo_monitoreo_alerta is None:
         raise HTTPException(
@@ -1363,9 +1430,14 @@ def _obtener_reporte_barrido(db: Session, barrido: TelegramBarrido) -> ReporteAl
         )
         .where(
             MonitoreoOpcion.tipo_monitoreo_alerta_id == barrido.tipo_monitoreo_alerta_id,
-            MonitoreoOpcion.activo.is_(True),
-            TipoMonitoreoFlujo.activo.is_(True),
-            TipoMonitoreoFlujo.codigo.in_([TIPO_FLUJO_BARRIDO, TIPO_FLUJO_AMBOS]),
+            or_(
+                and_(
+                    MonitoreoOpcion.activo.is_(True),
+                    TipoMonitoreoFlujo.activo.is_(True),
+                    TipoMonitoreoFlujo.codigo.in_([TIPO_FLUJO_BARRIDO, TIPO_FLUJO_AMBOS]),
+                ),
+                and_(historico, TelegramBarridoRespuesta.id.is_not(None)),
+            ),
         )
         .group_by(MonitoreoOpcion.id, MonitoreoOpcion.nombre, MonitoreoOpcion.descripcion, MonitoreoOpcion.color)
         .order_by(MonitoreoOpcion.orden)
@@ -2531,6 +2603,7 @@ def _recibir_callback_menu_principal(
 
     if isinstance(data, str) and (
         data.startswith(CALLBACK_REPORTE_BARRIDOS_PREFIX) or data.startswith(CALLBACK_REPORTE_ALERTA_PREFIX)
+        or data.startswith(("RBID:", "RBPG:"))
     ):
         if not _es_administrador(int(telegram_user_id)):
             _responder_si_es_posible(sender, int(chat_id), "No tiene permisos para generar reportes.")
@@ -2549,6 +2622,13 @@ def _recibir_callback_menu_principal(
                 telefono=contacto.telefono,
                 chat_id=contacto.chat_id,
             )
+        if data.startswith("RBID:"):
+            return _estadisticas_barrido(db, sender, int(chat_id), data[5:])
+        if data.startswith("RBPG:"):
+            pagina = re.fullmatch(r"RBPG:([0-9]{1,19}):([0-9]{1,10})", data)
+            if pagina and int(pagina[1]) < 2**63:
+                return _historial_barridos(db, sender, int(chat_id), int(pagina[1]), int(pagina[2]))
+            return _historial_barridos(db, sender, int(chat_id))
         prefix = (
             CALLBACK_REPORTE_BARRIDOS_PREFIX
             if data.startswith(CALLBACK_REPORTE_BARRIDOS_PREFIX)
@@ -2558,19 +2638,9 @@ def _recibir_callback_menu_principal(
             tipo_monitoreo_alerta_id = int(data.removeprefix(prefix))
         except ValueError:
             tipo_monitoreo_alerta_id = 0
-        reporte = _enviar_reporte_barrido_telegram(
-            db=db,
-            sender=sender,
-            chat_id=int(chat_id),
-            tipo_monitoreo_alerta_id=tipo_monitoreo_alerta_id,
-        )
-        return TelegramWebhookRespuesta(
-            estado="REPORTE_BARRIDO_ENVIADO",
-            mensaje=f"Reporte de barrido generado para {reporte.nombre_tipo_monitoreo_alerta}.",
-            contacto_id=contacto.id,
-            telefono=contacto.telefono,
-            chat_id=contacto.chat_id,
-        )
+        if not 0 < tipo_monitoreo_alerta_id < 2**63:
+            return _historial_barridos(db, sender, int(chat_id))
+        return _historial_barridos(db, sender, int(chat_id), tipo_monitoreo_alerta_id)
 
     if isinstance(data, str) and data.startswith(CALLBACK_TIPO_ALERTA_PREFIX):
         try:
@@ -2975,14 +3045,10 @@ def procesar_update(update: dict[str, Any], db: Session, sender: TelegramSender 
                 telefono=contacto.telefono,
                 chat_id=contacto.chat_id,
             )
-        _mostrar_menu_reportes_si_es_posible(db, sender, int(chat_id))
-        return TelegramWebhookRespuesta(
-            estado="MENU_REPORTES",
-            mensaje="Se mostro el menu de reportes.",
-            contacto_id=contacto.id,
-            telefono=contacto.telefono,
-            chat_id=contacto.chat_id,
-        )
+        partes = texto.strip().split(maxsplit=1)
+        if len(partes) == 2:
+            return _estadisticas_barrido(db, sender, int(chat_id), partes[1])
+        return _historial_barridos(db, sender, int(chat_id))
 
     if _es_inicio_o_menu(texto):
         contacto = _contacto_autorizado_por_identidad(db, int(chat_id), int(telegram_user_id))
