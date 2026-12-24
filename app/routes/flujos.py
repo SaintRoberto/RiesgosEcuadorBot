@@ -810,11 +810,19 @@ _guardia = Lock()
 
 def _boton_general():
     conf = cola.get_settings()
+    if conf.barridos_async and conf.barridos_piloto and conf.barridos_general_permanente:
+        return "SCRIPT_GENERAL:NUEVO:"
     codigo = cola.codigo_general()
     hoy = datetime.now(ZoneInfo("America/Guayaquil")).strftime("%Y%m%d")
     if conf.barridos_async and conf.barridos_piloto and codigo and codigo.startswith("GENERAL-TG-" + hoy + "-"):
         return "SCRIPT_GENERAL:" + codigo + ":"
     return None
+
+
+def _ultimo_general(db):
+    return db.scalar(select(func.max(TelegramBarrido.id)).where(
+        TelegramBarrido.codigo.like("GENERAL-TG-%")
+    ))
 
 
 def _general(db, actor, data, sender):
@@ -826,9 +834,10 @@ def _general(db, actor, data, sender):
         tipo = db.get(TipoMonitoreoAlerta, int(valor)) if re.fullmatch(r"[0-9]{1,9}", valor) else None
         if not tipo or not tipo.activo or not _opciones_monitoreo_barrido_activas(db, tipo.id):
             raise HTTPException(409, "Emergencia no disponible.")
+        ultimo = _ultimo_general(db)
         token = secrets.token_hex(12)
         with _guardia:
-            _confirmaciones[actor] = (token, prefijo, tipo.id, tipo.descripcion, time.monotonic() + 300)
+            _confirmaciones[actor] = (token, prefijo, tipo.id, tipo.descripcion, time.monotonic() + 300, ultimo)
         pregunta = f"¿Deseas lanzar el barrido de {tipo.descripcion} a TODOS los contactos elegibles?"
         _responder_si_es_posible(sender, actor, pregunta, reply_markup={"inline_keyboard": [
             [{"text": "Sí, enviar a todos", "callback_data": "SCRIPT_GENERAL:SI:" + token}],
@@ -846,15 +855,18 @@ def _general(db, actor, data, sender):
         mensaje = f"Barrido de {actual[3]} cancelado."
         _responder_si_es_posible(sender, actor, mensaje)
         return TelegramWebhookRespuesta(estado="BARRIDO_CANCELADO", mensaje=mensaje)
-    codigo = cola.codigo_general()
+    permanente = cola.get_settings().barridos_general_permanente
+    codigo = "GENERAL-TG-P-" + actual[0] if permanente else cola.codigo_general()
     db.execute(sql("SELECT pg_advisory_xact_lock(41006821)"))
+    if permanente and _ultimo_general(db) != actual[5]:
+        raise HTTPException(409, "Se inició otro barrido. Consulte /progreso y vuelva a elegir en /barridos.")
     previo = db.scalar(select(TelegramBarrido.id).where(TelegramBarrido.codigo == codigo))
     if previo:
         raise HTTPException(409, f"Esta autorización ya se usó en el barrido {previo}. Consulte /progreso.")
     tipo = db.get(TipoMonitoreoAlerta, actual[2], populate_existing=True)
     if not tipo or not tipo.activo or tipo.descripcion != actual[3] or not _opciones_monitoreo_barrido_activas(db, tipo.id):
         raise HTTPException(409, "La emergencia cambió. Abra /barridos.")
-    if not db.scalar(sql("""SELECT s.id FROM sitbot_salida s JOIN telegram_barridos b ON b.id=s.barrido
+    if not permanente and not db.scalar(sql("""SELECT s.id FROM sitbot_salida s JOIN telegram_barridos b ON b.id=s.barrido
         WHERE b.codigo='PILOTO' AND b.tipo_monitoreo_alerta_id=:tipo AND s.actor=:actor AND s.chat=:actor
         AND s.estado='enviado' AND s.clase='encuesta' AND s.fin>now()-interval '24 hours' LIMIT 1"""),
         {"tipo": tipo.id, "actor": actor}):

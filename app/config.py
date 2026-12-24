@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     telegram_admin_user_ids: str = ""
     barridos_async: bool = False
     barridos_piloto: bool = False
+    barridos_general_permanente: bool = False
     barridos_por_segundo: int = Field(20, ge=1, le=25)
     barridos_concurrencia: int = Field(15, ge=1, le=32)
     barridos_max_reintentos: int = Field(5, ge=0, le=10)

@@ -122,3 +122,23 @@ Con BARRIDOS_ASYNC y BARRIDOS_PILOTO activos, el operador puede habilitar una ca
 El relevo no crea ningún barrido. En el chat privado del bot, un administrador que haya recibido la encuesta piloto del mismo tipo en las últimas 24 horas puede usar /barridos y elegir General junto a la emergencia. Revisar el tipo en la pregunta. Solo «Sí, enviar a todos» crea la cola. Cancelar, cambiar de selección general, reiniciar el worker o dejar pasar cinco minutos invalida la confirmación. Una clave permite un solo lote entre todos los administradores y tipos de emergencia, incluso después de finalizar. Una clave nueva permite otro envío, incluso a personas que recibieron uno anterior. Los botones masivos antiguos siguen bloqueados mientras esté activo el piloto.
 
 Consultar /progreso para ver el avance. El total inicial cuenta contactos elegibles en cola. El worker puede omitir contactos desvinculados o con formularios en curso y registrar fallos de entrega.
+
+## Menú general permanente para administradores
+
+En SitBot-v2 con BARRIDOS_ASYNC=true y BARRIDOS_PILOTO=true, ejecutar una sola vez
+`.venv/bin/python -m scripts.relevo_worker --general-permanente`. El comando guarda
+BARRIDOS_GENERAL_PERMANENTE=true en el .env local y reinicia el worker. Si hay un
+lote de la modalidad diaria pendiente, esperar a que termine antes de cambiar.
+No se necesita SITBOT_GENERAL para los nuevos lotes. El cambio no crea un barrido.
+
+Abrir /barridos en el chat privado. «Solo para mí» es opcional. «General» muestra
+la emergencia y pide confirmación. Cada confirmación dura cinco minutos y se usa
+una sola vez. El envío a los contactos elegibles se inicia al elegir «Sí, enviar a
+todos». Consultar /progreso. Al finalizar la cola de envíos, se puede seleccionar
+otra vez la misma emergencia u otra distinta y confirmar un nuevo envío. Si otro
+administrador inició un barrido desde la selección, volver a abrir el menú.
+No hay que renovar la autorización al cambiar de día ni al reiniciar el worker.
+
+Para volver al piloto individual esperar a que termine la cola, quitar
+BARRIDOS_GENERAL_PERMANENTE y SITBOT_GENERAL del entorno y del .env y ejecutar
+`.venv/bin/python -m scripts.relevo_worker` sin opciones.

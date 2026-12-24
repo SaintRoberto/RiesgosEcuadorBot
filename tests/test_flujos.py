@@ -2058,10 +2058,11 @@ def test_webhook_reportes_muestra_menu_y_envia_texto_con_grafico() -> None:
 
         assert menu.status_code == 200
         assert menu.json()["estado"] == "MENU_REPORTES"
-        assert sender.messages[-1]["text"] == "Que reportes desea visualizar"
-        assert sender.messages[-1]["reply_markup"]["inline_keyboard"] == [
-            [{"text": "REPORTES ALERTAS", "callback_data": "MENU_REPORTE_ALERTAS"}],
-            [{"text": "REPORTES BARRIDOS", "callback_data": "MENU_REPORTE_BARRIDOS"}],
+        assert "Barridos · Página 1" in sender.messages[-1]["text"]
+        opciones = sender.messages[-1]["reply_markup"]["inline_keyboard"]
+        assert opciones[-1] == [
+            {"text": "Filtrar por tipo", "callback_data": "MENU_REPORTE_BARRIDOS"},
+            {"text": "Reportes de alertas", "callback_data": "MENU_REPORTE_ALERTAS"},
         ]
 
         menu_alertas = client.post(
@@ -2155,11 +2156,20 @@ def test_webhook_reportes_muestra_menu_y_envia_texto_con_grafico() -> None:
 
         assert respuesta_barridos.status_code == 200
         data_barridos = respuesta_barridos.json()
-        assert data_barridos["estado"] == "REPORTE_BARRIDO_ENVIADO"
-        assert data_barridos["mensaje"] == f"Reporte de barrido generado para {tipo_alerta_nombre}."
-        assert f"Reporte de alertas: {tipo_alerta_nombre}" in sender.messages[-1]["text"]
-        assert f"Barrido id: {barrido_id}" in sender.messages[-1]["text"]
-        assert "- NIVEL MENU: 1" in sender.messages[-1]["text"]
+        assert data_barridos["estado"] == "MENU_REPORTES"
+        boton = sender.messages[-1]["reply_markup"]["inline_keyboard"][0][0]
+        assert boton["callback_data"] == f"RBID:{barrido_id}"
+        detalle = client.post("/api/telegram/webhook", json={
+            "update_id": 114,
+            "callback_query": {"id": "detalle", "from": {"id": chat_id},
+                               "message": {"chat": {"id": chat_id, "type": "private"}},
+                               "data": boton["callback_data"]},
+        })
+        assert detalle.json()["estado"] == "REPORTE_BARRIDO_ENVIADO"
+        assert f"Barrido #{barrido_id} · {tipo_alerta_nombre}" in sender.messages[-1]["text"]
+        assert "Respuestas registradas: 1" in sender.messages[-1]["text"]
+        assert "NIVEL MENU: 1 (100.0 %)" in sender.messages[-1]["text"]
+        assert sender.photos[-1]["caption"] == f"Barrido #{barrido_id}"
         assert sender.photos[-1]["photo"].startswith("https://quickchart.io/chart?")
     finally:
         flujos.get_settings = get_settings_original

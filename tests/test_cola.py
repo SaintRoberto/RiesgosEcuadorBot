@@ -645,3 +645,55 @@ def test_general_telegram(tipo, monkeypatch):
     assert sql("select count(*) from telegram_barridos") == 2
     assert w.reservar() is None
     assert len(fake.calls) == 6
+
+
+def test_general_permanente(tipo, monkeypatch, tmp_path):
+    from scripts.relevo_worker import habilitar_general
+    from app.config import Settings
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("BARRIDOS_GENERAL_PERMANENTE", raising=False)
+    monkeypatch.setenv("SITBOT_GENERAL", "20000101-01")
+    archivo = tmp_path / ".env"
+    archivo.write_text("BARRIDOS_PILOTO=true\nBARRIDOS_ASYNC=true")
+    habilitar_general()
+    habilitar_general()
+    assert archivo.read_text().count("BARRIDOS_GENERAL_PERMANENTE") == 1
+    assert Settings().barridos_general_permanente
+    conf = get_settings()
+    monkeypatch.setattr(conf, "barridos_piloto", True)
+    monkeypatch.setattr(conf, "telegram_admin_user_ids", "[1,2]")
+    monkeypatch.setattr(conf, "barridos_general_permanente", True)
+    menu = Fake()
+    with SessionLocal() as db:
+        botones = f._teclado_menu_scripts(db)["inline_keyboard"]
+        assert botones[0][0]["text"].startswith("Solo para mí")
+        general = botones[-1][0]["callback_data"]
+        assert general == f"SCRIPT_GENERAL:NUEVO:{tipo}"
+
+    def pulsar(actor, data):
+        with SessionLocal() as db:
+            return f._recibir_callback_menu_principal(
+                {"id": "x", "from": {"id": actor}, "data": data,
+                 "message": {"chat": {"id": actor, "type": "private"}}},
+                db, menu).estado
+
+    def seleccionar(actor):
+        assert pulsar(actor, general) == "CONFIRMACION_REQUERIDA"
+        return menu.calls[-1][1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+
+    a, b = seleccionar(1), seleccionar(2)
+    assert sql("select count(*) from sitbot_salida") == 0
+    assert pulsar(1, a) == "BARRIDO_ENCOLADO"
+    assert pulsar(1, a) == "BARRIDO_NO_INICIADO"
+    assert pulsar(1, seleccionar(1)) == "BARRIDO_NO_INICIADO"
+    assert sql("select count(*) from sitbot_salida") == 2
+    monkeypatch.delenv("SITBOT_GENERAL")
+    fake = Fake()
+    for _ in range(4):
+        sql("update sitbot_salida set disponible=now()")
+        w.enviar(fake, w.reservar())
+    assert w.reservar() is None
+    assert pulsar(2, b) == "BARRIDO_NO_INICIADO"
+    assert pulsar(1, seleccionar(1)) == "BARRIDO_ENCOLADO"
+    assert sql("select count(distinct codigo) from telegram_barridos") == 2
