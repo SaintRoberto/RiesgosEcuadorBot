@@ -39,7 +39,7 @@ PREGUNTAS = BASE_CHAT + " AND s.actor IS NOT NULL" + TURNO
 MASIVO = """SELECT * FROM sitbot_salida s WHERE estado='pendiente'
 AND barrido IS NOT NULL AND clase=:clase AND disponible<=now()
 AND (NOT :piloto OR (EXISTS (
-    SELECT FROM telegram_barridos b WHERE b.id=s.barrido AND b.codigo=:autorizado))
+    SELECT FROM telegram_barridos b WHERE b.id=s.barrido AND starts_with(b.codigo,'GENERAL-TG-')))
     OR (s.chat=s.actor AND s.actor=ANY(CAST(:admins AS bigint[]))
     AND EXISTS (SELECT FROM telegram_barridos b WHERE b.id=s.barrido AND b.codigo='PILOTO')))
 ORDER BY disponible,id LIMIT 1 FOR UPDATE SKIP LOCKED"""
@@ -131,7 +131,6 @@ def elegir_masivo(db):
             {
                 "clase": clase,
                 "piloto": settings.barridos_piloto,
-                "autorizado": cola.codigo_general(),
                 "admins": list(f._admin_telegram_user_ids())
                 if settings.barridos_piloto
                 else [],

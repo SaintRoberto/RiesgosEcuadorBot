@@ -810,10 +810,8 @@ _guardia = Lock()
 
 def _boton_general():
     conf = cola.get_settings()
-    codigo = cola.codigo_general()
-    hoy = datetime.now(ZoneInfo("America/Guayaquil")).strftime("%Y%m%d")
-    if conf.barridos_async and conf.barridos_piloto and codigo and codigo.startswith("GENERAL-TG-" + hoy + "-"):
-        return "SCRIPT_GENERAL:" + codigo + ":"
+    if conf.barridos_async and conf.barridos_piloto:
+        return "SCRIPT_GENERAL:TIPO:"
     return None
 
 
@@ -848,17 +846,9 @@ def _general(db, actor, data, sender):
         return TelegramWebhookRespuesta(estado="BARRIDO_CANCELADO", mensaje=mensaje)
     codigo = cola.codigo_general()
     db.execute(sql("SELECT pg_advisory_xact_lock(41006821)"))
-    previo = db.scalar(select(TelegramBarrido.id).where(TelegramBarrido.codigo == codigo))
-    if previo:
-        raise HTTPException(409, f"Esta autorización ya se usó en el barrido {previo}. Consulte /progreso.")
     tipo = db.get(TipoMonitoreoAlerta, actual[2], populate_existing=True)
     if not tipo or not tipo.activo or tipo.descripcion != actual[3] or not _opciones_monitoreo_barrido_activas(db, tipo.id):
         raise HTTPException(409, "La emergencia cambió. Abra /barridos.")
-    if not db.scalar(sql("""SELECT s.id FROM sitbot_salida s JOIN telegram_barridos b ON b.id=s.barrido
-        WHERE b.codigo='PILOTO' AND b.tipo_monitoreo_alerta_id=:tipo AND s.actor=:actor AND s.chat=:actor
-        AND s.estado='enviado' AND s.clase='encuesta' AND s.fin>now()-interval '24 hours' LIMIT 1"""),
-        {"tipo": tipo.id, "actor": actor}):
-        raise HTTPException(409, f"Primero use Solo para mí de {tipo.descripcion} en /barridos.")
     texto = SCRIPT_BARRIDO_LLUVIA_MENSAJE if tipo.id == TIPO_ALERTA_LLUVIAS_ID else f"Barrido de {tipo.descripcion}"
     total, b, _ = cola._crear_lote(db, tipo, codigo, texto, datetime.now(ZoneInfo("America/Guayaquil")).date())
     mensaje = f"Barrido de {tipo.descripcion} ID {b.id}. Contactos en cola: {total}. Consulte /progreso."
@@ -884,8 +874,10 @@ def _teclado_menu_scripts(db: Session) -> dict[str, Any]:
     }
     general = _boton_general()
     if general:
-        for tipo in tipos_monitoreo_alerta:
-            menu["inline_keyboard"].append([{"text": f"General · {tipo.descripcion}", "callback_data": general + str(tipo.id)}])
+        menu["inline_keyboard"] = [
+            [{"text": f"Enviar a TODOS · {tipo.descripcion}", "callback_data": general + str(tipo.id)}]
+            for tipo in tipos_monitoreo_alerta
+        ]
     return menu
 
 

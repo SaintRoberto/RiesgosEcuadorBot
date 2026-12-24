@@ -376,9 +376,9 @@ def test_piloto_solo_autor(tipo, monkeypatch):
     monkeypatch.setattr(get_settings(), "barridos_piloto", True)
     fake = Fake()
     with SessionLocal() as db:
-        boton = f._teclado_menu_scripts(db)["inline_keyboard"][0][0]
-        assert boton["text"].startswith("Solo para mí")
-        assert boton["callback_data"] == f"SCRIPT_PILOTO:{tipo}"
+        filas = f._teclado_menu_scripts(db)["inline_keyboard"]
+        assert [r[0]["callback_data"] for r in filas] == [f"SCRIPT_GENERAL:TIPO:{tipo}"]
+        boton = {"callback_data": f"SCRIPT_PILOTO:{tipo}"}
 
         def pulsar(actor, data, privado=True):
             return f._recibir_callback_menu_principal(
@@ -577,16 +577,12 @@ def test_barrido_200(tipo, monkeypatch):
 
 
 def test_general_telegram(tipo, monkeypatch):
-    from datetime import datetime
-    from zoneinfo import ZoneInfo
-
-    clave = datetime.now(ZoneInfo("America/Guayaquil")).strftime("%Y%m%d") + "-01"
     monkeypatch.setattr(get_settings(), "barridos_piloto", True)
     monkeypatch.setattr(f, "TIPO_ALERTA_LLUVIAS_ID", tipo)
-    monkeypatch.setenv("SITBOT_GENERAL", clave)
+    monkeypatch.delenv("SITBOT_GENERAL", raising=False)
     with SessionLocal() as db:
-        boton = f._teclado_menu_scripts(db)["inline_keyboard"][-1][0]
-    assert boton["text"] == "General · Lluvias"
+        boton = f._teclado_menu_scripts(db)["inline_keyboard"][0][0]
+    assert boton["text"] == "Enviar a TODOS · Lluvias"
     menu = Fake()
 
     def pedir(actor=1, chat="private", data=boton["callback_data"]):
@@ -604,22 +600,8 @@ def test_general_telegram(tipo, monkeypatch):
     si, no = elegir()
     assert pedir(data=no) == "BARRIDO_CANCELADO"
     assert pedir(data=si) == "BARRIDO_NO_INICIADO"
-    assert pedir(data=elegir()[0]) == "BARRIDO_NO_INICIADO"
     assert sql("select count(*) from sitbot_salida") == 0
-    with SessionLocal() as db:
-        cola.lanzar(
-            db,
-            db.get(TipoMonitoreoAlerta, tipo),
-            "PILOTO",
-            "Prueba",
-            date.today(),
-            [db.get(TelegramContacto, 1)],
-            piloto_id=1,
-        )
     fake = Fake()
-    w.enviar(fake, w.reservar())
-    sql("update sitbot_salida set disponible=now()")
-    w.enviar(fake, w.reservar())
 
     assert pedir(2) == "SCRIPT_NO_AUTORIZADO"
     assert pedir(chat="group") == "BARRIDO_BLOQUEADO"
@@ -628,20 +610,20 @@ def test_general_telegram(tipo, monkeypatch):
     si = elegir()[0]
     assert pedir(data=viejo) == "BARRIDO_NO_INICIADO"
     assert pedir(2, data=si) == "SCRIPT_NO_AUTORIZADO"
-    assert sql("select count(*) from sitbot_salida") == 1
+    assert sql("select count(*) from sitbot_salida") == 0
     with ThreadPoolExecutor(2) as pool:
         assert sorted(pool.map(lambda _: pedir(data=si), range(2))) == ["BARRIDO_ENCOLADO", "BARRIDO_NO_INICIADO"]
-    assert sql("select count(*) from sitbot_salida") == 3
-    monkeypatch.delenv("SITBOT_GENERAL")
-    assert w.reservar() is None
-    assert pedir() == "BARRIDO_BLOQUEADO"
-    monkeypatch.setenv("SITBOT_GENERAL", clave)
+    assert sql("select count(*) from sitbot_salida") == 2
+    assert sql("select codigo from telegram_barridos").startswith("GENERAL-TG-")
+    # Con un envío en curso no se puede crear otro.
+    assert pedir(data=elegir()[0]) == "BARRIDO_NO_INICIADO"
     for _ in range(2):
         w.enviar(fake, w.reservar())
     sql("update sitbot_salida set disponible=now()")
     for _ in range(2):
         w.enviar(fake, w.reservar())
-    assert pedir(data=elegir()[0]) == "BARRIDO_NO_INICIADO"
-    assert sql("select count(*) from telegram_barridos") == 2
     assert w.reservar() is None
-    assert len(fake.calls) == 6
+    assert len(fake.calls) == 4
+    assert sql("select count(*) from telegram_barridos") == 1
+    monkeypatch.setattr(get_settings(), "barridos_async", False)
+    assert pedir() == "BARRIDO_BLOQUEADO"

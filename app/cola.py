@@ -2,9 +2,9 @@
 
 import json
 import logging
-import os
-import re
 import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 from sqlalchemy import text
@@ -155,10 +155,8 @@ def procesar(engine):
 
 
 def codigo_general():
-    clave = os.environ.get("SITBOT_GENERAL", "")
-    if re.fullmatch(r"[0-9]{8}-[0-9]{2}", clave):
-        return "GENERAL-TG-" + clave
-    return None
+    ahora = datetime.now(ZoneInfo("America/Guayaquil"))
+    return "GENERAL-TG-" + ahora.strftime("%Y%m%d-%H%M%S")
 
 
 def lanzar(
